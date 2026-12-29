@@ -27,8 +27,8 @@ export function getCartoTileUrl(apiKey) {
 }
 
 export const CARTO_API_KEY =
-  typeof import.meta !== 'undefined' && import.meta.env?.VITE_CARTO_API_KEY
-    ? String(import.meta.env.VITE_CARTO_API_KEY).trim()
+  typeof import.meta !== 'undefined' && import.meta.env?.CARTO_API_KEY
+    ? String(import.meta.env.CARTO_API_KEY).trim()
     : '';
 
 export const CARTO_VOYAGER_URL = getCartoTileUrl(CARTO_API_KEY);
