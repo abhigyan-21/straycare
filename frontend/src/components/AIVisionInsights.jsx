@@ -1,84 +1,267 @@
-import React from 'react';
-import { Sparkles, AlertCircle, ShieldAlert, Heart } from 'lucide-react';
+import React, { useState } from 'react';
+import {
+    Sparkles,
+    AlertCircle,
+    ShieldAlert,
+    Info,
+    ChevronDown,
+    ChevronUp,
+} from 'lucide-react';
+import '../styles/AIVisionInsights.css';
 
-const AIVisionInsights = ({ aiData }) => {
-    if (!aiData) return null;
+const formatFieldLabel = (key) => {
+    if (!key) return '';
+    return String(key)
+        .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+        .replace(/[_-]+/g, ' ')
+        .trim()
+        .replace(/\b\w/g, (c) => c.toUpperCase());
+};
 
-    if (aiData.status === 'PENDING') {
+const isKnown = (val) => {
+    if (val === null || val === undefined || val === '') return false;
+    const str = String(val).trim().toLowerCase();
+    return str !== 'unknown' && str !== 'none' && str !== 'n/a';
+};
+
+const getUrgencyMeta = (urgency) => {
+    const u = String(urgency || '').trim().toUpperCase();
+    if (u === 'CRITICAL') return { label: 'Critical', cls: 'avi-urgency-critical', Icon: ShieldAlert };
+    if (u === 'HIGH') return { label: 'High', cls: 'avi-urgency-high', Icon: ShieldAlert };
+    if (u === 'MEDIUM') return { label: 'Medium', cls: 'avi-urgency-medium', Icon: AlertCircle };
+    if (u === 'LOW') return { label: 'Low', cls: 'avi-urgency-low', Icon: Info };
+    return { label: 'Unknown', cls: 'avi-urgency-unknown', Icon: Info };
+};
+
+const buildInjuryTags = (inj) => {
+    const tags = [];
+    if (inj.bleeding === 'YES') tags.push({ label: 'Bleeding suspected', cls: 'avi-tag-danger' });
+    if (inj.swelling === 'YES') tags.push({ label: 'Swelling observed', cls: 'avi-tag-warning' });
+    if (inj.openWound === 'YES') tags.push({ label: 'Open wound', cls: 'avi-tag-danger' });
+    if (inj.abnormalPosition === 'YES') tags.push({ label: 'Abnormal positioning', cls: 'avi-tag-warning' });
+    if (inj.confidenceLabel && inj.confidenceLabel !== 'UNKNOWN') {
+        tags.push({
+            label: `${inj.confidenceLabel.charAt(0) + inj.confidenceLabel.slice(1).toLowerCase()} confidence`,
+            cls: 'avi-tag-positive',
+        });
+    }
+    return tags;
+};
+
+const AIVisionInsights = ({ aiData, defaultExpanded = false }) => {
+    const [expanded, setExpanded] = useState(defaultExpanded);
+
+    if (!aiData || typeof aiData !== 'object') return null;
+
+    const status = String(aiData.assessmentStatus || aiData.status || '').toUpperCase();
+
+    if (status === 'PENDING') {
         return (
-            <div className="ai-insights-pending" style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#6366f1', fontSize: '0.9rem', marginTop: '8px', padding: '8px 12px', backgroundColor: '#eef2ff', borderRadius: '6px' }}>
-                <Sparkles size={16} />
+            <div className="avi-card avi-pending" role="status">
+                <Sparkles size={15} />
                 <span>AI is analyzing this report...</span>
             </div>
         );
     }
 
-    if (aiData.status === 'FAILED') {
+    if (status === 'FAILED' || status === 'TIMEOUT' || status === 'API_UNAVAILABLE') {
         return (
-            <div className="ai-insights-failed" style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#ef4444', fontSize: '0.9rem', marginTop: '8px', padding: '8px 12px', backgroundColor: '#fef2f2', borderRadius: '6px' }}>
-                <AlertCircle size={16} />
-                <span>AI analysis failed.</span>
+            <div className="avi-card avi-failed" role="status">
+                <AlertCircle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+                <span>{aiData.message || 'AI visual screening could not be completed. Manual verification required.'}</span>
             </div>
         );
     }
 
-    // It's the parsed JSON object
-    const urgency = aiData['overall urgency based on visible evidence'] || aiData.urgency || '';
-    const isHighUrgency = urgency.toLowerCase().includes('high') || urgency.toLowerCase().includes('immediate') || urgency.toLowerCase().includes('critical');
-    
-    // Check if it's potentially just for adoption (e.g., healthy stray)
-    const visibleInjury = aiData['visible injury'] || '';
-    const isHealthy = visibleInjury.toLowerCase().includes('none') || visibleInjury.toLowerCase().includes('no ') || visibleInjury.toLowerCase() === 'unknown';
-    const isJustForAdoption = isHealthy && urgency.toLowerCase().includes('low');
+    if (status === 'NON_ANIMAL' || status === 'INSUFFICIENT_INFORMATION') {
+        const isNonAnimal = status === 'NON_ANIMAL';
+        const limitations = Array.isArray(aiData.limitations) ? aiData.limitations : [];
+        return (
+            <div className="avi-card avi-warning" role="status">
+                <div className="avi-header">
+                    <span className="avi-title">
+                        <span className="avi-sparkle avi-sparkle-manual" aria-hidden="true">
+                            <Info size={14} />
+                        </span>
+                        <span>{isNonAnimal ? 'No Animal Detected' : 'Manual Verification Required'}</span>
+                    </span>
+                </div>
+                {aiData.summary && <p className="avi-summary">{aiData.summary}</p>}
+                {limitations.length > 0 && (
+                    <ul className="avi-limitations">
+                        {limitations.map((item, idx) => (
+                            <li key={idx}>{item}</li>
+                        ))}
+                    </ul>
+                )}
+                <p className="avi-disclaimer">
+                    {aiData.disclaimer || 'AI-generated visual screening only — not a veterinary diagnosis.'}
+                </p>
+            </div>
+        );
+    }
+
+    // Completed structured assessment (with fallback support for legacy flat records)
+    const urgencyRaw = aiData.urgency || aiData['overall urgency based on visible evidence'] || 'UNKNOWN';
+    const urgencyMeta = getUrgencyMeta(urgencyRaw);
+    const UrgencyIcon = urgencyMeta.Icon;
+    const isManual = aiData.verificationMode === 'MANUAL_VERIFICATION_REQUIRED';
+
+    const injuries = Array.isArray(aiData.injuries) ? aiData.injuries : [];
+    const primaryInjury = injuries[0] || null;
+    const mobility = aiData.mobility && typeof aiData.mobility === 'object' ? aiData.mobility : null;
+    const limitations = Array.isArray(aiData.limitations) ? aiData.limitations : [];
+
+    const isStructured = 'injuryDetected' in aiData || Array.isArray(aiData.injuries) || typeof aiData.mobility === 'object';
+    const reservedKeys = new Set([
+        'status', 'assessmentStatus', 'urgency', 'overall urgency based on visible evidence',
+        'summary', 'injuries', 'injuryDetected', 'mobility', 'limitations',
+        'disclaimer', 'modelUsed', 'animalType', 'breed', 'ageCategory', 'visibleDistress',
+        'verificationMode', 'manualVerificationConfirmed', 'imageBasedOnly',
+    ]);
+
+    const legacyEntries = !isStructured
+        ? Object.entries(aiData).filter(([key, value]) => !reservedKeys.has(key) && typeof value !== 'object' && isKnown(value))
+        : [];
+
+    const hasDetails =
+        injuries.length > 0 ||
+        (mobility && isKnown(mobility.observation)) ||
+        isKnown(aiData.visibleDistress) ||
+        isKnown(aiData.breed) ||
+        limitations.length > 0 ||
+        legacyEntries.length > 0;
 
     return (
-        <div className="ai-insights-container" style={{ marginTop: '12px', padding: '12px', backgroundColor: '#f8fafc', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '10px', color: '#475569', fontWeight: '600', fontSize: '0.95rem' }}>
-                <Sparkles size={16} color="#6366f1" />
-                AI Insights
-            </div>
-            
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginBottom: '12px' }}>
-                {urgency && (
-                    <span style={{ 
-                        display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '4px 10px', borderRadius: '20px', fontSize: '0.8rem', fontWeight: '600',
-                        backgroundColor: isHighUrgency ? '#fee2e2' : '#fef9c3',
-                        color: isHighUrgency ? '#b91c1c' : '#a16207'
-                    }}>
-                        {isHighUrgency ? <ShieldAlert size={14} /> : <AlertCircle size={14} />}
-                        {urgency.toUpperCase()}
+        <div className="avi-card">
+            <div className="avi-header">
+                <span className="avi-title">
+                    <span className={`avi-sparkle ${isManual ? 'avi-sparkle-manual' : ''}`} aria-hidden="true">
+                        <Sparkles size={14} />
                     </span>
-                )}
-                {isJustForAdoption && (
-                    <span style={{ 
-                        display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '4px 10px', borderRadius: '20px', fontSize: '0.8rem', fontWeight: '600',
-                        backgroundColor: '#dcfce7', color: '#15803d'
-                    }}>
-                        <Heart size={14} />
-                        FOR ADOPTION
+                    <span>{isManual ? 'Manual Verification Required' : 'AI Visual Screening'}</span>
+                </span>
+                <span className="avi-badge-group">
+                    <span className={`avi-urgency ${urgencyMeta.cls}`}>
+                        <UrgencyIcon size={12} />
+                        {urgencyMeta.label} urgency
                     </span>
-                )}
+                </span>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: '6px', fontSize: '0.9rem', color: '#334155' }}>
-                {Object.entries(aiData).map(([key, value]) => {
-                    // Skip status (if it somehow made it here), and skip empty/unknowns
-                    if (key === 'status' || !value || value.toString().toLowerCase() === 'unknown' || value.toString().toLowerCase() === 'none') return null;
-                    if (key === 'overall urgency based on visible evidence' || key === 'urgency') return null; // Already shown as badge
+            {aiData.summary && (
+                <p className="avi-summary">{aiData.summary}</p>
+            )}
 
-                    // Capitalize key
-                    const formattedKey = key.split(' ').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+            {(isKnown(aiData.animalType) || isKnown(aiData.ageCategory) || primaryInjury) && (
+                <div className="avi-compact-meta">
+                    {isKnown(aiData.animalType) && (
+                        <span>Animal: <strong>{aiData.animalType}</strong></span>
+                    )}
+                    {isKnown(aiData.ageCategory) && (
+                        <span>Age: <strong>{aiData.ageCategory}</strong></span>
+                    )}
+                    {primaryInjury && isKnown(primaryInjury.type) && (
+                        <span>Primary injury: <strong>{primaryInjury.type}</strong></span>
+                    )}
+                </div>
+            )}
 
-                    return (
-                        <div key={key} style={{ display: 'flex', flexDirection: 'column' }}>
-                            <span style={{ fontSize: '0.75rem', textTransform: 'uppercase', color: '#94a3b8', fontWeight: '600', marginBottom: '2px' }}>
-                                {formattedKey}
-                            </span>
-                            <span style={{ fontWeight: '500' }}>{value.toString()}</span>
+            {hasDetails && (
+                <button
+                    type="button"
+                    className="avi-toggle-btn"
+                    onClick={() => setExpanded((prev) => !prev)}
+                    aria-expanded={expanded}
+                >
+                    {expanded ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+                    <span>{expanded ? 'Hide Detailed AI Assessment' : 'View Detailed AI Assessment'}</span>
+                </button>
+            )}
+
+            {expanded && (
+                <div className="avi-details">
+                    {(isKnown(aiData.breed) || isKnown(aiData.visibleDistress)) && (
+                        <div className="avi-meta-grid">
+                            {isKnown(aiData.breed) && (
+                                <div>
+                                    <span className="avi-field-label">Possible breed</span>
+                                    <span className="avi-field-value">{aiData.breed}</span>
+                                </div>
+                            )}
+                            {isKnown(aiData.visibleDistress) && (
+                                <div>
+                                    <span className="avi-field-label">Visible distress</span>
+                                    <span className="avi-field-value" style={{ textTransform: 'none', fontWeight: 500 }}>
+                                        {aiData.visibleDistress}
+                                    </span>
+                                </div>
+                            )}
                         </div>
-                    );
-                })}
-            </div>
+                    )}
+
+                    {mobility && isKnown(mobility.observation) && (
+                        <div className="avi-injury-panel">
+                            <p className="avi-panel-title">
+                                Mobility observation{mobility.confidenceLabel && mobility.confidenceLabel !== 'UNKNOWN' ? ` (${mobility.confidenceLabel.toLowerCase()} confidence)` : ''}
+                            </p>
+                            <p className="avi-summary" style={{ margin: 0 }}>{mobility.observation}</p>
+                        </div>
+                    )}
+
+                    {injuries.length > 0 && (
+                        <div className="avi-injury-panel">
+                            <p className="avi-panel-title">Visible injury observations ({injuries.length})</p>
+                            {injuries.map((inj, idx) => {
+                                const tags = buildInjuryTags(inj);
+                                return (
+                                    <div key={idx} className="avi-injury-item">
+                                        <div className="avi-injury-head">{inj.type || 'Observation'}</div>
+                                        {isKnown(inj.location) && (
+                                            <div className="avi-injury-loc">{inj.location}</div>
+                                        )}
+                                        {tags.length > 0 && (
+                                            <div className="avi-tag-row">
+                                                {tags.map((tag) => (
+                                                    <span key={tag.label} className={`avi-tag ${tag.cls}`}>{tag.label}</span>
+                                                ))}
+                                            </div>
+                                        )}
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    )}
+
+                    {legacyEntries.length > 0 && (
+                        <div className="avi-meta-grid">
+                            {legacyEntries.map(([key, value]) => (
+                                <div key={key}>
+                                    <span className="avi-field-label">{formatFieldLabel(key)}</span>
+                                    <span className="avi-field-value" style={{ textTransform: 'none', fontWeight: 500 }}>
+                                        {String(value)}
+                                    </span>
+                                </div>
+                            ))}
+                        </div>
+                    )}
+
+                    {limitations.length > 0 && (
+                        <div>
+                            <span className="avi-field-label">Assessment limitations</span>
+                            <ul className="avi-limitations">
+                                {limitations.map((item, idx) => (
+                                    <li key={idx}>{item}</li>
+                                ))}
+                            </ul>
+                        </div>
+                    )}
+
+                    <p className="avi-disclaimer">
+                        {aiData.disclaimer || 'AI-generated visual screening only — not a veterinary diagnosis. Always have a qualified veterinarian evaluate the animal.'}
+                    </p>
+                </div>
+            )}
         </div>
     );
 };

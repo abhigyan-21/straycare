@@ -1,20 +1,53 @@
 
+const crypto = require('crypto');
+const jwt = require('jsonwebtoken');
 const prisma = require('../../db/prisma');
-const Razorpay = require('razorpay');
 const { sendEmail } = require('../../services/email.service');
 const { uploadToCloudinary } = require('../../utils/cloudinary');
-
-let razorpay;
-if (process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET) {
-  razorpay = new Razorpay({
-    key_id: process.env.RAZORPAY_KEY_ID,
-    key_secret: process.env.RAZORPAY_KEY_SECRET,
-  });
-} else {
-  console.warn('⚠️ Razorpay keys missing. Funding features will be disabled.');
-}
+const { canManagePartnerResource, isAdmin } = require('../../utils/serializers');
+const { escapeHtml } = require('../../utils/escapeHtml');
+const { redis, isRedisReady } = require('../../db/redis');
 
 const fundingService = require('./funding.service');
+
+const MAX_MOCK_DONATION_AMOUNT = 100000;
+const MOCK_LINK_PREFIX = 'MOCK_DEMO_';
+const LEGACY_MOCK_PREFIX = 'mock-intent-';
+
+/**
+ * Resolve server-side payment mode.
+ * Defaults to 'disabled' when unset. Live Razorpay operations remain blocked
+ * until the pre-live security checklist (RAZORPAY_LIVE_CHECKLIST.md) is completed.
+ */
+function getPaymentMode() {
+  const raw = String(process.env.PAYMENT_MODE || 'disabled').trim().toLowerCase();
+  if (raw === 'mock') return 'mock';
+  if (raw === 'live') return 'live';
+  return 'disabled';
+}
+
+function rejectLivePaymentOperation(res, operation = 'Live payment operations') {
+  const mode = getPaymentMode();
+  if (mode === 'live') {
+    return res.status(503).json({
+      error: `${operation} are not enabled yet. Complete the Razorpay live security checklist before activating live mode.`,
+      paymentMode: 'live_blocked',
+    });
+  }
+  return res.status(503).json({
+    error: `${operation} are currently disabled.`,
+    paymentMode: mode,
+  });
+}
+
+function isMockDonationRecord(donation) {
+  const linkId = String(donation?.razorpayPaymentLinkId || '');
+  return (
+    donation?.status === 'SIMULATED_DEMO' ||
+    linkId.startsWith(MOCK_LINK_PREFIX) ||
+    linkId.startsWith(LEGACY_MOCK_PREFIX)
+  );
+}
 
 /**
  * @desc Get eligible support requests for a specific hub
@@ -70,9 +103,15 @@ const getHubs = async (req, res) => {
 const splitDonate = async (req, res) => {
   try {
     const { amount, category } = req.body;
+    const numericAmount = Number(amount);
 
-    if (!amount || amount <= 0) return res.status(400).json({ error: 'Valid amount is required' });
-    if (!category) return res.status(400).json({ error: 'Category is required' });
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0 || numericAmount > MAX_MOCK_DONATION_AMOUNT) {
+      return res.status(400).json({ error: `Valid amount between 1 and ${MAX_MOCK_DONATION_AMOUNT} is required` });
+    }
+    const validCategories = ['FOOD', 'TREATMENT', 'SHELTER'];
+    if (!category || !validCategories.includes(String(category).toUpperCase())) {
+      return res.status(400).json({ error: 'Valid category (FOOD, TREATMENT, SHELTER) is required' });
+    }
 
     const campaigns = await prisma.campaign.findMany({
       where: {
@@ -108,98 +147,8 @@ const splitDonate = async (req, res) => {
  * @route POST /api/funding/confirm-split
  * @access Private (requires verifyToken)
  */
-const confirmSplit = async (req, res) => {
-  try {
-    const { totalAmount, splits } = req.body;
-    const userId = req.user.id;
-
-    if (!totalAmount || !splits || splits.length === 0) {
-      return res.status(400).json({ error: 'Valid totalAmount and splits are required' });
-    }
-
-    if (!razorpay) {
-      return res.status(503).json({ error: 'Payment gateway unavailable.' });
-    }
-
-    // Prepare transfers for Razorpay Route
-    const transfers = [];
-    let calculatedTotal = 0;
-
-    for (const split of splits) {
-      // Find the partner to get their razorpayAccountId
-      let partner = null;
-      if (split.partnerId) {
-        partner = await prisma.partner.findUnique({
-          where: { id: split.partnerId },
-          select: { razorpayAccountId: true }
-        });
-      }
-
-      if (!partner || !partner.razorpayAccountId) {
-        console.warn(`Campaign ${split.campaignId} (Partner ${split.partnerId}) does not have a linked Razorpay account. Skipping transfer for this split.`);
-        // In production, we might throw an error or handle fallback. For MVP, we skip or route to platform.
-        // Let's assume MVP has it.
-      } else {
-        transfers.push({
-          account: partner.razorpayAccountId,
-          amount: Math.round(split.amount * 100), // paise
-          currency: 'INR',
-          notes: {
-            campaignId: split.campaignId
-          },
-          linked_account_notes: ['campaignId'],
-          on_hold: 0
-        });
-      }
-      calculatedTotal += split.amount;
-    }
-
-    // For MVP/Test Mode, if no partners have real linked accounts, we still generate the order
-    // so the checkout flow works and the DB records the splits.
-    // Razorpay receipt max length is 40 characters.
-    const receiptStr = `sp_${userId.substring(0, 8)}_${Date.now()}`;
-    const orderOptions = {
-      amount: Math.round(calculatedTotal * 100),
-      currency: 'INR',
-      receipt: receiptStr,
-    };
-
-    if (transfers.length > 0) {
-      orderOptions.transfers = transfers;
-    }
-
-    // Create the master order
-    const order = await razorpay.orders.create(orderOptions);
-
-    // Create Donation records for each split linked to the same order ID
-    const donationOperations = splits.map(split =>
-      prisma.donation.create({
-        data: {
-          userId,
-          partnerId: split.partnerId,
-          campaignId: split.campaignId,
-          grossAmount: split.amount,
-          razorpayPaymentLinkId: order.id, // Using order ID to link them all
-          razorpayPaymentId: null,
-          status: 'INITIATED',
-          platformFee: 0,
-          platformFeePercentage: 0,
-          netAmount: split.amount,
-        }
-      })
-    );
-
-    await prisma.$transaction(donationOperations);
-
-    res.status(201).json({
-      status: 'success',
-      order
-    });
-
-  } catch (error) {
-    console.error('Error confirming split:', error);
-    res.status(500).json({ error: 'Internal Server Error' });
-  }
+const confirmSplit = async (_req, res) => {
+  return rejectLivePaymentOperation(res, 'Split Razorpay payment orders');
 };
 
 /**
@@ -207,64 +156,8 @@ const confirmSplit = async (req, res) => {
  * @route POST /api/funding/hubs/:category/subscribe
  * @access Private
  */
-const createHubSubscription = async (req, res) => {
-  try {
-    const { category } = req.params;
-    const { amount } = req.body;
-    const userId = req.user.id;
-
-    if (!amount || amount <= 0) {
-      return res.status(400).json({ error: 'Valid amount is required' });
-    }
-
-    if (!razorpay) {
-      return res.status(503).json({ error: 'Payment gateway unavailable.' });
-    }
-
-    // 1. Create a Razorpay Plan for this specific amount dynamically
-    // In production, plans might be pre-created, but creating on the fly works for varying amounts.
-    const plan = await razorpay.plans.create({
-      period: 'monthly',
-      interval: 1,
-      item: {
-        name: `Furzo ${category.toUpperCase()} Hub Monthly Subscription`,
-        amount: Math.round(amount * 100),
-        currency: 'INR',
-        description: `Monthly contribution to the ${category} Hub.`
-      }
-    });
-
-    // 2. Create the Subscription
-    const subscription = await razorpay.subscriptions.create({
-      plan_id: plan.id,
-      customer_notify: 1,
-      total_count: 120, // 10 years by default
-    });
-
-    // 3. Save to database
-    // We'll store the category in the type field for reference
-    await prisma.subscription.create({
-      data: {
-        userId,
-        partnerId: 'SYSTEM', // Not tied to a single partner initially
-        type: category.toUpperCase() === 'TREATMENT' ? 'TREATMENT' : (category.toUpperCase() === 'FOOD' ? 'FOOD' : 'SHELTER'),
-        razorpaySubscriptionId: subscription.id,
-        amount: Number(amount),
-        status: 'CREATED',
-        nextCheckout: new Date(),
-      }
-    });
-
-    res.status(201).json({
-      status: 'success',
-      subscriptionId: subscription.id,
-      short_url: subscription.short_url,
-    });
-
-  } catch (error) {
-    console.error('Error creating subscription:', error);
-    res.status(500).json({ error: 'Internal Server Error' });
-  }
+const createHubSubscription = async (_req, res) => {
+  return rejectLivePaymentOperation(res, 'Recurring Razorpay subscriptions');
 };
 
 // In-memory registry for general volunteers pending cooldown
@@ -275,255 +168,17 @@ const pendingVolunteers = new Map(); // key: `${userId}-general`, value: { timeo
  * @route POST /api/funding/donate
  * @access Private (requires verifyToken)
  */
-const createDonationOrder = async (req, res) => {
-  try {
-    const { amount, type, partnerId, clinicId, campaignId } = req.body;
-    const userId = req.user.id;
-    // Robust fallback for MVP: Donation schema strictly requires valid partnerId and campaignId
-    let resolvedPartnerId = partnerId || clinicId || req.user.partnerId || req.user.clinicId;
-    if (!resolvedPartnerId || resolvedPartnerId === 'mock-partner-id') {
-      let fbPartner = await prisma.partner.findFirst();
-      if (!fbPartner) {
-        fbPartner = await prisma.partner.create({ data: { name: 'Platform General Fund' } });
-      }
-      resolvedPartnerId = fbPartner.id;
-    }
-
-    let resolvedCampaignId = campaignId;
-    if (!resolvedCampaignId) {
-      let fbCamp = await prisma.campaign.findFirst();
-      if (!fbCamp) {
-        fbCamp = await prisma.campaign.create({
-          data: {
-            title: 'Platform General Fund',
-            description: 'General platform donations',
-            goalAmount: 1000000,
-            partnerId: resolvedPartnerId,
-            createdBy: userId
-          }
-        });
-      }
-      resolvedCampaignId = fbCamp.id;
-    }
-
-    // ── Validation ──────────────────────────────────────────────
-    if (!amount || !type) {
-      return res.status(400).json({ error: 'amount and type are required' });
-    }
-
-    const validTypes = ['FOOD', 'TREATMENT', 'SHELTER', 'CAMPAIGN'];
-    if (!validTypes.includes(type)) {
-      return res
-        .status(400)
-        .json({ error: `type must be one of: ${validTypes.join(', ')}` });
-    }
-
-    if (type === 'CAMPAIGN' && !resolvedCampaignId) {
-      return res
-        .status(400)
-        .json({ error: 'campaignId is required for CAMPAIGN donations' });
-    }
-
-    if (amount <= 0) {
-      return res
-        .status(400)
-        .json({ error: 'amount must be a positive number' });
-    }
-
-    // ── Create Razorpay Order ───────────────────────────────────
-    if (!razorpay) {
-      return res.status(503).json({ error: 'Payment gateway unavailable.' });
-    }
-    const order = await razorpay.orders.create({
-      amount: Math.round(amount * 100), // Razorpay expects paise
-      currency: 'INR',
-      receipt: userId,
-    });
-
-    // ── Persist a PENDING donation record ───────────────────────
-    const donation = await prisma.donation.create({
-      data: {
-        userId,
-        partnerId: resolvedPartnerId,
-        campaignId: resolvedCampaignId,
-        grossAmount: amount,
-        razorpayPaymentLinkId: order.id,
-        razorpayPaymentId: null,
-        status: 'INITIATED',
-        platformFee: 0,
-        platformFeePercentage: 0,
-        netAmount: amount,
-      },
-    });
-
-    res.status(201).json({
-      order,
-      donationId: donation.id,
-    });
-  } catch (error) {
-    console.error('Error creating donation order:', error);
-    res.status(500).json({ error: 'Internal Server Error' });
-  }
+const createDonationOrder = async (_req, res) => {
+  return rejectLivePaymentOperation(res, 'Razorpay payment orders');
 };
 
 /**
- * @desc  Handle Razorpay webhook events (order.paid)
+ * @desc  Handle Razorpay webhook events (disabled until raw-body HMAC & idempotency are implemented)
  * @route POST /api/funding/webhook
- * @access Public — called by Razorpay, verified via HMAC signature
+ * @access Public — currently disabled
  */
-const handleRazorpayWebhook = async (req, res) => {
-  // const signature = req.headers['x-razorpay-signature'];
-
-  // ── 1. Verify webhook signature ──────────────────────────────
-  // const expectedSignature = crypto
-  //   .createHmac('sha256', process.env.RAZORPAY_WEBHOOK_SECRET)
-  //   .update(JSON.stringify(req.body))
-  //   .digest('hex');
-
-  // if (expectedSignature !== signature) {
-  //   console.error('⚠️  Razorpay webhook signature verification failed');
-  //   return res.status(400).json({ error: 'Invalid webhook signature' });
-  // }
-
-  // ── 2. Process event ─────────────────────────────────────────
-  const event = req.body.event;
-
-  if (event === 'order.paid') {
-    const orderId = req.body.payload.order.entity.id;
-    // const amountPaise = req.body.payload.order.entity.amount;
-
-    try {
-      // Find all PENDING donations linked to this Razorpay order
-      const donations = await prisma.donation.findMany({
-        where: { razorpayPaymentLinkId: orderId },
-      });
-
-      if (donations.length === 0) {
-        console.error(`❌ No donation found for order ${orderId}`);
-        return res.status(200).json({ received: true });
-      }
-
-      const operations = [];
-
-      // Mark all these donations as SUCCESS
-      operations.push(
-        prisma.donation.updateMany({
-          where: { razorpayPaymentLinkId: orderId },
-          data: { status: 'WEBHOOK_VERIFIED', razorpayPaymentId: req.body?.payload?.payment?.entity?.id || null },
-        })
-      );
-
-      // Bump raisedAmount for each campaign
-      for (const donation of donations) {
-        if (donation.campaignId) {
-          operations.push(
-            prisma.campaign.update({
-              where: { id: donation.campaignId },
-              data: {
-                raisedAmount: {
-                  increment: donation.grossAmount,
-                },
-              },
-            })
-          );
-        }
-      }
-
-      await prisma.$transaction(operations);
-
-      console.log(
-        `✅ Donation fulfilled | order ${orderId} | user ${donations[0].userId} | splits: ${donations.length}`
-      );
-    } catch (err) {
-      console.error('❌ Webhook fulfillment error (order.paid):', err);
-    }
-  } else if (event === 'subscription.charged') {
-    const subscriptionId = req.body.payload.subscription.entity.id;
-    const paymentId = req.body.payload.payment.entity.id;
-    const amountPaise = req.body.payload.payment.entity.amount;
-
-    try {
-      const subscription = await prisma.subscription.findFirst({
-        where: { razorpaySubscriptionId: subscriptionId }
-      });
-
-      if (subscription) {
-        // Run Smart Recommendation Engine for this month's split
-        const campaigns = await prisma.campaign.findMany({
-          where: {
-            requestType: 'SUPPORT_REQUEST',
-            category: subscription.type,
-            status: { in: ['ACTIVE', 'ENDING_SOON'] }
-          },
-          include: { partner: true }
-        });
-
-        const scoredCampaigns = campaigns.map(c => {
-          c.priorityScore = fundingService.calculatePriorityScore(c);
-          return c;
-        });
-
-        const splits = fundingService.generateSplitRecommendation(amountPaise / 100, scoredCampaigns);
-
-        const transfers = [];
-        for (const split of splits) {
-          const partner = await prisma.partner.findUnique({
-            where: { id: split.partnerId },
-            select: { razorpayAccountId: true }
-          });
-
-          if (partner && partner.razorpayAccountId) {
-            transfers.push({
-              account: partner.razorpayAccountId,
-              amount: Math.round(split.amount * 100),
-              currency: 'INR',
-              notes: { campaignId: split.campaignId },
-              linked_account_notes: ['campaignId'],
-              on_hold: 0
-            });
-          }
-        }
-
-        // Programmatically route the funds to the selected partners right now
-        if (transfers.length > 0 && razorpay) {
-          await razorpay.payments.transfer(paymentId, { transfers });
-        }
-
-        const donationOperations = splits.map(split =>
-          prisma.donation.create({
-            data: {
-              userId: subscription.userId,
-              partnerId: split.partnerId,
-              campaignId: split.campaignId,
-              grossAmount: split.amount,
-              razorpayPaymentLinkId: subscriptionId,
-              razorpayPaymentId: paymentId,
-              status: 'WEBHOOK_VERIFIED',
-              platformFee: 0,
-              platformFeePercentage: 0,
-              netAmount: split.amount,
-            }
-          })
-        );
-
-        const campaignOps = splits.map(split =>
-          prisma.campaign.update({
-            where: { id: split.campaignId },
-            data: { raisedAmount: { increment: split.amount } }
-          })
-        );
-
-        await prisma.$transaction([...donationOperations, ...campaignOps]);
-
-        console.log(`✅ Autopay Subscription dynamically routed! Sub: ${subscriptionId} | Payment: ${paymentId}`);
-      }
-    } catch (err) {
-      console.error('❌ Webhook fulfillment error (subscription.charged):', err);
-    }
-  }
-
-  // Always return 200 so Razorpay does not retry
-  res.status(200).json({ received: true });
+const handleRazorpayWebhook = async (_req, res) => {
+  return rejectLivePaymentOperation(res, 'Razorpay webhook processing');
 };
 
 /**
@@ -665,25 +320,67 @@ const getCampaigns = async (req, res) => {
 const updateCampaign = async (req, res) => {
   try {
     const { id } = req.params;
-    const data = { ...req.body };
 
-    if (data.goalAmount !== undefined) {
-      data.goalAmount = parseFloat(data.goalAmount);
+    const existing = await prisma.campaign.findUnique({ where: { id } });
+    if (!existing) {
+      return res.status(404).json({ error: 'Campaign not found' });
     }
-    if (data.startDate) {
-      data.startDate = new Date(data.startDate);
+
+    if (!canManagePartnerResource(req.user, existing.partnerId)) {
+      return res.status(403).json({ error: 'Forbidden: You are not authorized to update this campaign' });
     }
-    if (data.endDate) {
-      data.deadline = new Date(data.endDate);
-      delete data.endDate;
+
+    // Explicit allowlist — blocks mass assignment of raisedAmount, partnerId, createdBy, etc.
+    const {
+      title,
+      description,
+      purpose,
+      goalAmount,
+      startDate,
+      endDate,
+      startTime,
+      location,
+      theme,
+      image,
+      banner,
+      status,
+    } = req.body;
+
+    const data = {};
+    if (title !== undefined) data.title = String(title);
+    if (description !== undefined) data.description = String(description);
+    if (purpose !== undefined) data.purpose = String(purpose);
+    if (location !== undefined) data.location = String(location);
+    if (theme !== undefined) data.theme = String(theme);
+    if (startTime !== undefined) data.startTime = String(startTime);
+    if (image !== undefined) data.image = image;
+    if (banner !== undefined) data.banner = banner;
+
+    if (goalAmount !== undefined) {
+      const parsedGoal = Number(goalAmount);
+      if (!Number.isFinite(parsedGoal) || parsedGoal <= 0) {
+        return res.status(400).json({ error: 'goalAmount must be a positive number' });
+      }
+      data.goalAmount = parsedGoal;
     }
-    if (data.clinicId) {
-      data.partnerId = data.clinicId;
-      delete data.clinicId;
+    if (startDate) {
+      data.startDate = new Date(startDate);
     }
-    if (data.status === 'APPROVED') data.status = 'ACTIVE';
-    if (data.status === 'PENDING') data.status = 'DRAFT';
-    if (data.status === 'REJECTED') data.status = 'PAUSED';
+    if (endDate) {
+      data.deadline = new Date(endDate);
+    }
+
+    const allowedStatuses = ['DRAFT', 'ACTIVE', 'PAUSED', 'ENDING_SOON', 'COMPLETED'];
+    if (status !== undefined) {
+      const mapped =
+        status === 'APPROVED' ? 'ACTIVE' :
+        status === 'PENDING' ? 'DRAFT' :
+        status === 'REJECTED' ? 'PAUSED' : status;
+      if (!allowedStatuses.includes(mapped)) {
+        return res.status(400).json({ error: 'Invalid campaign status' });
+      }
+      data.status = mapped;
+    }
 
     const updatedCampaign = await prisma.campaign.update({
       where: { id },
@@ -701,13 +398,33 @@ const deleteCampaign = async (req, res) => {
   try {
     const { id } = req.params;
 
-    try {
-      await prisma.campaignVolunteer.deleteMany({ where: { campaignId: id } });
-      await prisma.donation.deleteMany({ where: { campaignId: id } });
-    } catch (err) {
-      console.warn('Non-fatal error cleaning up relations during campaign delete:', err);
+    const existing = await prisma.campaign.findUnique({
+      where: { id },
+      include: { _count: { select: { donations: true } } },
+    });
+    if (!existing) {
+      return res.status(404).json({ error: 'Campaign not found' });
     }
 
+    if (!canManagePartnerResource(req.user, existing.partnerId)) {
+      return res.status(403).json({ error: 'Forbidden: You are not authorized to delete this campaign' });
+    }
+
+    // Preserve historical donation records: archive instead of deleting when donations exist
+    if (existing._count.donations > 0) {
+      const archived = await prisma.campaign.update({
+        where: { id },
+        data: { status: 'PAUSED' },
+      });
+      return res.json({
+        status: 'success',
+        archived: true,
+        message: 'Campaign has existing donations and was archived instead of deleted to preserve records.',
+        data: archived,
+      });
+    }
+
+    await prisma.campaignVolunteer.deleteMany({ where: { campaignId: id } });
     const deletedCampaign = await prisma.campaign.delete({
       where: { id },
     });
@@ -748,21 +465,33 @@ const getFundingHighlights = async (req, res) => {
       });
 
       const contributionMap = {};
+      const demoContributionMap = {};
       donations.forEach(d => {
-        if (!contributionMap[d.userId]) {
-          contributionMap[d.userId] = {
+        const targetMap = isMockDonationRecord(d) ? demoContributionMap : contributionMap;
+        if (!targetMap[d.userId]) {
+          targetMap[d.userId] = {
             name: d.user?.name || 'Anonymous User',
-            avatar: d.user?.avatar,
-            totalAmount: 0
+            avatar: d.user?.avatarUrl || null,
+            totalAmount: 0,
+            isSimulated: isMockDonationRecord(d),
           };
         }
-        contributionMap[d.userId].totalAmount += Number(d.grossAmount || 0);
+        targetMap[d.userId].totalAmount += Number(d.grossAmount || 0);
       });
 
       for (const userId in contributionMap) {
         if (contributionMap[userId].totalAmount > maxContribution) {
           maxContribution = contributionMap[userId].totalAmount;
           topContributor = contributionMap[userId];
+        }
+      }
+      // Fall back to clearly flagged simulated demo contributor only in mock mode
+      if (!topContributor && getPaymentMode() === 'mock') {
+        for (const userId in demoContributionMap) {
+          if (demoContributionMap[userId].totalAmount > maxContribution) {
+            maxContribution = demoContributionMap[userId].totalAmount;
+            topContributor = demoContributionMap[userId];
+          }
         }
       }
     } catch (dbErr) {
@@ -825,13 +554,15 @@ const getFundingHighlights = async (req, res) => {
         topContributor: topContributor ? {
           name: topContributor.name,
           avatar: topContributor.avatar,
-          totalAmount: maxContribution
-        } : null
+          totalAmount: maxContribution,
+          isSimulated: Boolean(topContributor.isSimulated),
+        } : null,
+        paymentMode: getPaymentMode(),
       }
     });
   } catch (error) {
     console.error('Error fetching highlights:', error);
-    res.status(500).json({ error: error.stack || 'Internal Server Error' });
+    res.status(500).json({ error: 'Internal Server Error' });
   }
 };
 
@@ -997,81 +728,82 @@ const checkVolunteerStatus = async (req, res) => {
  */
 const mockDonateCampaign = async (req, res) => {
   try {
-    const { id } = req.params;
-    const { amount } = req.body;
-    const userId = req.user.id;
-
-    if (!amount || amount <= 0) {
-      return res.status(400).json({ error: 'Valid amount is required.' });
+    if (getPaymentMode() !== 'mock') {
+      return res.status(503).json({
+        error: 'Demo donations are currently disabled.',
+        paymentMode: getPaymentMode(),
+      });
     }
 
-    // Update campaign raisedAmount
+    const { id } = req.params;
+    const rawAmount = Number(req.body?.amount);
+    const userId = req.user.id;
+
+    if (!Number.isFinite(rawAmount) || rawAmount <= 0 || rawAmount > MAX_MOCK_DONATION_AMOUNT) {
+      return res.status(400).json({
+        error: `Amount must be a number between 1 and ${MAX_MOCK_DONATION_AMOUNT}.`,
+      });
+    }
+
+    const amount = Math.round(rawAmount * 100) / 100;
+    const mockRef = `${MOCK_LINK_PREFIX}${crypto.randomUUID()}`;
+    const isGeneralCard = ['general-card-1', 'general-card-2', 'general-card-3'].includes(id);
+
     let campaign = null;
-    try {
+    if (isGeneralCard) {
       const fallbackCampaign = await prisma.campaign.findFirst({ select: { id: true, partnerId: true } });
-
-      if (id.startsWith('general-card-')) {
-        // Map card IDs to types:
-        // Card 1: Support feeding our pets -> FOOD
-        // Card 2: Support treatment of our pets -> TREATMENT
-        // Card 3: Support providing shelter for our pets -> SHELTER
-        let type = 'FOOD';
-        if (id === 'general-card-2') type = 'TREATMENT';
-        if (id === 'general-card-3') type = 'SHELTER';
-
-        if (fallbackCampaign) {
-          await prisma.donation.create({
-            data: {
-              userId,
-              partnerId: fallbackCampaign.partnerId,
-              campaignId: fallbackCampaign.id,
-              grossAmount: Number(amount),
-              razorpayPaymentLinkId: `mock-intent-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-              razorpayPaymentId: null,
-              status: 'WEBHOOK_VERIFIED',
-              platformFee: 0,
-              platformFeePercentage: 0,
-              netAmount: Number(amount)
-            }
-          });
-        }
-        console.log(`💵 Mock donation successful: user ${userId} donated ₹${amount} to general fund type ${type}`);
-      } else {
-        campaign = await prisma.campaign.update({
-          where: { id },
-          data: {
-            raisedAmount: {
-              increment: Number(amount)
-            }
-          }
-        });
-
-        // Record a SUCCESS donation in database
+      if (fallbackCampaign) {
+        // Recorded with SELF_REPORTED + MOCK_DEMO_ prefix until SIMULATED_DEMO enum migration is approved
         await prisma.donation.create({
           data: {
             userId,
-            partnerId: campaign.partnerId,
-            campaignId: id,
-            grossAmount: Number(amount),
-            razorpayPaymentLinkId: `mock-intent-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+            partnerId: fallbackCampaign.partnerId,
+            campaignId: fallbackCampaign.id,
+            grossAmount: amount,
+            razorpayPaymentLinkId: mockRef,
             razorpayPaymentId: null,
-            status: 'WEBHOOK_VERIFIED',
+            status: 'SELF_REPORTED',
             platformFee: 0,
             platformFeePercentage: 0,
-            netAmount: Number(amount)
-          }
+            netAmount: amount,
+          },
         });
-
-        console.log(`💵 Mock donation successful: user ${userId} donated ₹${amount} to campaign ${id}`);
       }
-    } catch (err) {
-      console.warn("DB update failed, mock donation skipped writing to database.", err.message);
+    } else {
+      const existingCampaign = await prisma.campaign.findUnique({ where: { id } });
+      if (!existingCampaign) {
+        return res.status(404).json({ error: 'Campaign not found.' });
+      }
+
+      const [updatedCampaign] = await prisma.$transaction([
+        prisma.campaign.update({
+          where: { id },
+          data: { raisedAmount: { increment: amount } },
+        }),
+        prisma.donation.create({
+          data: {
+            userId,
+            partnerId: existingCampaign.partnerId,
+            campaignId: id,
+            grossAmount: amount,
+            razorpayPaymentLinkId: mockRef,
+            razorpayPaymentId: null,
+            status: 'SELF_REPORTED',
+            platformFee: 0,
+            platformFeePercentage: 0,
+            netAmount: amount,
+          },
+        }),
+      ]);
+      campaign = updatedCampaign;
     }
 
     res.status(200).json({
       status: 'success',
-      message: 'Mock payment processed and recorded successfully.',
-      data: campaign
+      isSimulated: true,
+      paymentMode: 'mock',
+      message: 'Demo donation recorded (simulated — no real payment processed).',
+      data: campaign,
     });
   } catch (error) {
     console.error('Error in mock donation endpoint:', error);
@@ -1094,69 +826,83 @@ const getDistance = (lat1, lon1, lat2, lon2) => {
   return d;
 };
 
+const signVolunteerToken = ({ campaignId, userId, action }) => {
+  return jwt.sign(
+    { campaignId, userId, action, jti: crypto.randomBytes(16).toString('hex'), purpose: 'VOLUNTEER_ACTION' },
+    process.env.JWT_SECRET,
+    { expiresIn: '72h' }
+  );
+};
+
+const verifyVolunteerToken = (token, expectedAction) => {
+  const decoded = jwt.verify(token, process.env.JWT_SECRET);
+  if (decoded.purpose !== 'VOLUNTEER_ACTION' || decoded.action !== expectedAction || !decoded.campaignId || !decoded.userId || !decoded.jti) {
+    throw new Error('Invalid volunteer token');
+  }
+  return decoded;
+};
+
 /**
  * @desc Find and email general volunteers within 20km of the campaign's partner
  * @route POST /api/funding/campaigns/:id/notify
- * @access Private (Vet/Admin)
+ * @access Private (Owning Partner Staff / Admin)
  */
 const notifyNearbyVolunteers = async (req, res) => {
   try {
     const { id } = req.params;
 
-    // 1. Fetch campaign and its partner location coordinates
     const campaign = await prisma.campaign.findUnique({
       where: { id },
-      include: {
-        partner: true
-      }
+      include: { partner: true }
     });
 
     if (!campaign) {
       return res.status(404).json({ error: 'Campaign not found' });
     }
 
+    if (!canManagePartnerResource(req.user, campaign.partnerId) && campaign.createdBy !== req.user.id) {
+      return res.status(403).json({ error: 'Forbidden: Not authorized to notify volunteers for this campaign' });
+    }
+
     const clinicLat = campaign.partner?.lat;
     const clinicLng = campaign.partner?.lng;
 
-    // 2. Fetch all general volunteers
     const generalVolunteers = await prisma.generalVolunteer.findMany({
       include: {
-        user: true
+        user: { select: { id: true, name: true, email: true } },
       }
     });
 
-    const notifiedVolunteers = [];
+    let notifiedCount = 0;
     const radiusLimit = 20; // 20 km
+    const baseUrl = `${req.protocol}://${req.get('host')}`;
 
-    // 3. Filter volunteers by distance & trigger email simulation
     for (const volunteer of generalVolunteers) {
       let isWithinRadius = false;
       let calculatedDistance = null;
 
       if (clinicLat && clinicLng && volunteer.lat && volunteer.lng) {
         calculatedDistance = getDistance(clinicLat, clinicLng, volunteer.lat, volunteer.lng);
-        if (calculatedDistance <= radiusLimit) {
-          isWithinRadius = true;
-        }
+        if (calculatedDistance <= radiusLimit) isWithinRadius = true;
       } else {
-        // Fallback: if coordinates are missing, match them generally so they aren't ignored
         isWithinRadius = true;
       }
 
       if (isWithinRadius && volunteer.user?.email) {
-        const baseUrl = `${req.protocol}://${req.get('host')}`;
-        const confirmUrl = `${baseUrl}/api/funding/campaigns/volunteer/confirm?campaignId=${campaign.id}&userId=${volunteer.userId}`;
-        const cancelUrl = `${baseUrl}/api/funding/campaigns/volunteer/cancel-email?campaignId=${campaign.id}&userId=${volunteer.userId}`;
+        const confirmToken = signVolunteerToken({ campaignId: campaign.id, userId: volunteer.userId, action: 'confirm' });
+        const cancelToken = signVolunteerToken({ campaignId: campaign.id, userId: volunteer.userId, action: 'decline' });
+        const confirmUrl = `${baseUrl}/api/funding/campaigns/volunteer/confirm?token=${encodeURIComponent(confirmToken)}`;
+        const cancelUrl = `${baseUrl}/api/funding/campaigns/volunteer/cancel-email?token=${encodeURIComponent(cancelToken)}`;
 
         const htmlContent = `
           <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #f0f0f0; border-radius: 8px;">
             <h2 style="color: #346c02; text-align: center;">Help Needed Near You!</h2>
-            <p>Hello ${volunteer.user.name},</p>
-            <p>A campaign in your local area, <strong>"${campaign.title}"</strong>, is looking for volunteer assistance.</p>
+            <p>Hello ${escapeHtml(volunteer.user.name)},</p>
+            <p>A campaign in your local area, <strong>"${escapeHtml(campaign.title)}"</strong>, is looking for volunteer assistance.</p>
             <p style="background-color: #f9fbf7; padding: 15px; border-left: 4px solid #346c02; font-style: italic;">
-              "${campaign.description}"
+              "${escapeHtml(campaign.description)}"
             </p>
-            <p><strong>Campaign Location:</strong> ${campaign.location || 'Local Clinic Area'}</p>
+            <p><strong>Campaign Location:</strong> ${escapeHtml(campaign.location || 'Local Clinic Area')}</p>
             ${calculatedDistance ? `<p><strong>Distance to you:</strong> ${calculatedDistance.toFixed(1)} km</p>` : ''}
             <div style="text-align: center; margin: 30px 0;">
               <a href="${confirmUrl}" style="background-color: #346c02; color: white; padding: 12px 25px; text-decoration: none; border-radius: 20px; font-weight: bold; display: inline-block; margin-right: 10px;">
@@ -1172,233 +918,134 @@ const notifyNearbyVolunteers = async (req, res) => {
           </div>
         `;
 
-        // Send email in the background
         sendEmail({
           to: volunteer.user.email,
           subject: `[Volunteer Callout] Help needed for: ${campaign.title}`,
           html: htmlContent
-        }).catch(err => console.error(`❌ Error sending volunteer callout email to ${volunteer.user.email}:`, err.message));
+        }).catch(err => console.error('Error sending volunteer callout email:', err.message));
 
-        notifiedVolunteers.push({
-          userId: volunteer.userId,
-          name: volunteer.user.name,
-          email: volunteer.user.email,
-          distanceKm: calculatedDistance
-        });
+        notifiedCount++;
       }
     }
 
+    // Do NOT return volunteer email addresses or PII in the API response
     res.status(200).json({
       status: 'success',
-      message: `Successfully notified ${notifiedVolunteers.length} volunteer(s).`,
-      notifiedCount: notifiedVolunteers.length,
-      volunteers: notifiedVolunteers
+      message: `Successfully notified ${notifiedCount} volunteer(s).`,
+      notifiedCount,
     });
   } catch (error) {
-    console.error('Error sending volunteer callout notifications:', error);
+    console.error('Error sending volunteer callout notifications:', error.message);
     res.status(500).json({ error: 'Internal Server Error' });
   }
 };
 
-/**
- * @desc Confirm participation for a specific campaign from the email link
- * @route GET /api/funding/campaigns/volunteer/confirm
- * @access Public (called from email click)
- */
-const confirmVolunteerCampaign = async (req, res) => {
+async function handleVolunteerEmailAction(req, res, expectedAction) {
+  const token = req.method === 'POST' ? req.body?.token : req.query?.token;
+  if (!token) {
+    return res.status(400).send('<h1>Invalid Link</h1><p>Missing verification token.</p>');
+  }
+
+  let decoded;
   try {
-    const { campaignId, userId } = req.query;
+    decoded = verifyVolunteerToken(String(token), expectedAction);
+  } catch {
+    return res.status(400).send('<h1>Link Expired or Invalid</h1><p>Please request a new volunteer invitation link.</p>');
+  }
 
-    if (!campaignId || !userId) {
-      return res.status(400).send('<h1>Invalid Link</h1><p>Missing campaignId or userId parameters.</p>');
-    }
+  const { campaignId, userId, jti } = decoded;
+  const campaign = await prisma.campaign.findUnique({ where: { id: campaignId }, select: { id: true, title: true } });
+  if (!campaign) {
+    return res.status(404).send('<h1>Not Found</h1><p>Campaign does not exist.</p>');
+  }
 
-    // 1. Verify user and campaign exist
-    const user = await prisma.user.findUnique({ where: { id: userId } });
-    const campaign = await prisma.campaign.findUnique({ where: { id: campaignId } });
+  const isConfirm = expectedAction === 'confirm';
+  const safeTitle = escapeHtml(campaign.title);
 
-    if (!user || !campaign) {
-      return res.status(404).send('<h1>Not Found</h1><p>User or Campaign does not exist.</p>');
-    }
-
-    // 2. Check if a response record already exists
-    const existing = await prisma.campaignVolunteer.findUnique({
-      where: {
-        userId_campaignId: {
-          userId,
-          campaignId
-        }
-      }
-    });
-
-    if (existing) {
-      return res.send(`
-        <!DOCTYPE html>
-        <html>
-        <head>
-          <title>Response Already Recorded</title>
-          <style>
-            body { font-family: Arial, sans-serif; background-color: #fdfdf9; color: #333; text-align: center; padding: 50px; }
-            .container { max-width: 500px; margin: 0 auto; background: white; padding: 40px; border-radius: 12px; border: 4px solid #ffd4b2; box-shadow: 0 4px 15px rgba(0,0,0,0.05); }
-            h1 { color: #e65c00; }
-            p { font-size: 1.1rem; line-height: 1.6; color: #555; }
-            .badge { background: #e65c00; color: white; padding: 5px 15px; border-radius: 20px; font-weight: bold; display: inline-block; margin-top: 15px; }
-          </style>
-        </head>
-        <body>
-          <div class="container">
-            <h1>Response Already Recorded</h1>
-            <p>You have already responded to this volunteering callout (Status: <strong>${existing.status}</strong>).</p>
-            <p>To avoid changes after planning has begun, your response cannot be modified.</p>
-            <div class="badge">${existing.status}</div>
-          </div>
-        </body>
-        </html>
-      `);
-    }
-
-    // 3. Create the specific volunteer registration with status 'CONFIRMED'
-    try {
-      await prisma.campaignVolunteer.create({
-        data: {
-          userId,
-          campaignId,
-          status: 'CONFIRMED'
-        }
-      });
-      console.log(`✅ User ${userId} successfully confirmed specific volunteer registration for campaign ${campaignId}`);
-    } catch (_err) {
-      console.warn("DB offline, simulating confirmation success page.");
-    }
-
-    // 3. Return a beautiful thank-you HTML page
-    res.send(`
+  // GET renders a confirmation button (POST) so email security scanners cannot trigger state changes
+  if (req.method === 'GET') {
+    const actionPath = isConfirm ? '/api/funding/campaigns/volunteer/confirm' : '/api/funding/campaigns/volunteer/cancel-email';
+    const label = isConfirm ? 'Confirm Volunteering' : 'Decline Volunteering';
+    const color = isConfirm ? '#346c02' : '#d9534f';
+    return res.send(`
       <!DOCTYPE html>
       <html>
-      <head>
-        <title>Volunteer Confirmation</title>
-        <style>
-          body { font-family: Arial, sans-serif; background-color: #fdfdf9; color: #333; text-align: center; padding: 50px; }
-          .container { max-width: 500px; margin: 0 auto; background: white; padding: 40px; border-radius: 12px; border: 4px solid #f0f7e6; box-shadow: 0 4px 15px rgba(0,0,0,0.05); }
-          h1 { color: #346c02; }
-          p { font-size: 1.1rem; line-height: 1.6; color: #555; }
-          .badge { background: #346c02; color: white; padding: 5px 15px; border-radius: 20px; font-weight: bold; display: inline-block; margin-top: 15px; }
-        </style>
-      </head>
-      <body>
-        <div class="container">
-          <h1>Thank You!</h1>
-          <p>Your volunteer participation for <strong>"${campaign.title}"</strong> has been successfully confirmed!</p>
-          <p>We are excited to work with you. Details and coordination instructions will be shared shortly.</p>
-          <div class="badge">CONFIRMED</div>
+      <head><title>${escapeHtml(label)}</title></head>
+      <body style="font-family: Arial, sans-serif; text-align: center; padding: 50px; background: #fdfdf9;">
+        <div style="max-width: 500px; margin: 0 auto; background: #fff; padding: 40px; border-radius: 12px; border: 2px solid #eee;">
+          <h1 style="color: ${color};">${escapeHtml(label)}</h1>
+          <p>Click below to ${isConfirm ? 'confirm' : 'decline'} your participation for <strong>"${safeTitle}"</strong>.</p>
+          <form method="POST" action="${actionPath}">
+            <input type="hidden" name="token" value="${escapeHtml(token)}" />
+            <button type="submit" style="background:${color}; color:#fff; border:none; padding:12px 28px; border-radius:20px; font-size:16px; cursor:pointer;">${escapeHtml(label)}</button>
+          </form>
         </div>
       </body>
       </html>
     `);
+  }
+
+  // POST executes the single-use state change
+  if (isRedisReady()) {
+    const claimed = await redis.set(`vol:tok:${jti}`, '1', 'EX', 72 * 3600, 'NX');
+    if (!claimed) {
+      return res.status(409).send('<h1>Already Used</h1><p>This link has already been used.</p>');
+    }
+  }
+
+  const existing = await prisma.campaignVolunteer.findUnique({
+    where: { userId_campaignId: { userId, campaignId } }
+  });
+  if (existing) {
+    return res.send(`
+      <!DOCTYPE html>
+      <html>
+      <head><title>Response Already Recorded</title></head>
+      <body style="font-family: Arial, sans-serif; text-align: center; padding: 50px; background: #fdfdf9;">
+        <div style="max-width: 500px; margin: 0 auto; background: #fff; padding: 40px; border-radius: 12px; border: 2px solid #ffd4b2;">
+          <h1 style="color: #e65c00;">Response Already Recorded</h1>
+          <p>Your status is already <strong>${escapeHtml(existing.status)}</strong>.</p>
+        </div>
+      </body>
+      </html>
+    `);
+  }
+
+  const statusVal = isConfirm ? 'CONFIRMED' : 'DECLINED';
+  await prisma.campaignVolunteer.create({
+    data: { userId, campaignId, status: statusVal }
+  });
+
+  const color = isConfirm ? '#346c02' : '#d9534f';
+  return res.send(`
+    <!DOCTYPE html>
+    <html>
+    <head><title>${isConfirm ? 'Volunteer Confirmation' : 'Response Recorded'}</title></head>
+    <body style="font-family: Arial, sans-serif; text-align: center; padding: 50px; background: #fdfdf9;">
+      <div style="max-width: 500px; margin: 0 auto; background: #fff; padding: 40px; border-radius: 12px; border: 2px solid ${color};">
+        <h1 style="color: ${color};">${isConfirm ? 'Thank You!' : 'Response Recorded'}</h1>
+        <p>Your volunteer response for <strong>"${safeTitle}"</strong> has been recorded as <strong>${escapeHtml(statusVal)}</strong>.</p>
+      </div>
+    </body>
+    </html>
+  `);
+}
+
+const confirmVolunteerCampaign = async (req, res) => {
+  try {
+    return await handleVolunteerEmailAction(req, res, 'confirm');
   } catch (error) {
-    console.error('Error confirming specific campaign volunteering:', error);
-    res.status(500).send('<h1>Server Error</h1><p>An unexpected error occurred. Please try again later.</p>');
+    console.error('Error confirming campaign volunteering:', error.message);
+    res.status(500).send('<h1>Server Error</h1><p>An unexpected error occurred.</p>');
   }
 };
 
-/**
- * @desc Cancel/Decline participation for a specific campaign from the email link
- * @route GET /api/funding/campaigns/volunteer/cancel-email
- * @access Public (called from email click)
- */
 const cancelVolunteerCampaignEmail = async (req, res) => {
   try {
-    const { campaignId, userId } = req.query;
-
-    if (!campaignId || !userId) {
-      return res.status(400).send('<h1>Invalid Link</h1><p>Missing campaignId or userId parameters.</p>');
-    }
-
-    // 1. Verify user and campaign exist
-    const user = await prisma.user.findUnique({ where: { id: userId } });
-    const campaign = await prisma.campaign.findUnique({ where: { id: campaignId } });
-
-    if (!user || !campaign) {
-      return res.status(404).send('<h1>Not Found</h1><p>User or Campaign does not exist.</p>');
-    }
-
-    // 2. Check if a response record already exists
-    const existing = await prisma.campaignVolunteer.findUnique({
-      where: {
-        userId_campaignId: {
-          userId,
-          campaignId
-        }
-      }
-    });
-
-    if (existing) {
-      return res.send(`
-        <!DOCTYPE html>
-        <html>
-        <head>
-          <title>Response Already Recorded</title>
-          <style>
-            body { font-family: Arial, sans-serif; background-color: #fdfdf9; color: #333; text-align: center; padding: 50px; }
-            .container { max-width: 500px; margin: 0 auto; background: white; padding: 40px; border-radius: 12px; border: 4px solid #ffd4b2; box-shadow: 0 4px 15px rgba(0,0,0,0.05); }
-            h1 { color: #e65c00; }
-            p { font-size: 1.1rem; line-height: 1.6; color: #555; }
-            .badge { background: #e65c00; color: white; padding: 5px 15px; border-radius: 20px; font-weight: bold; display: inline-block; margin-top: 15px; }
-          </style>
-        </head>
-        <body>
-          <div class="container">
-            <h1>Response Already Recorded</h1>
-            <p>You have already responded to this volunteering callout (Status: <strong>${existing.status}</strong>).</p>
-            <p>To avoid changes after planning has begun, your response cannot be modified.</p>
-            <div class="badge">${existing.status}</div>
-          </div>
-        </body>
-        </html>
-      `);
-    }
-
-    // 3. Create specific volunteer registration with status 'DECLINED'
-    try {
-      await prisma.campaignVolunteer.create({
-        data: {
-          userId,
-          campaignId,
-          status: 'DECLINED'
-        }
-      });
-      console.log(`❌ User ${userId} cancelled/declined volunteer response for campaign ${campaignId}`);
-    } catch (_err) {
-      console.warn("DB offline or error deleting volunteer entry, simulating cancel page.");
-    }
-
-    // 3. Return a response HTML page
-    res.send(`
-      <!DOCTYPE html>
-      <html>
-      <head>
-        <title>Response Recorded</title>
-        <style>
-          body { font-family: Arial, sans-serif; background-color: #fdfdf9; color: #333; text-align: center; padding: 50px; }
-          .container { max-width: 500px; margin: 0 auto; background: white; padding: 40px; border-radius: 12px; border: 4px solid #fcebeb; box-shadow: 0 4px 15px rgba(0,0,0,0.05); }
-          h1 { color: #d9534f; }
-          p { font-size: 1.1rem; line-height: 1.6; color: #555; }
-          .badge { background: #d9534f; color: white; padding: 5px 15px; border-radius: 20px; font-weight: bold; display: inline-block; margin-top: 15px; }
-        </style>
-      </head>
-      <body>
-        <div class="container">
-          <h1>Response Recorded</h1>
-          <p>You have successfully declined/withdrawn volunteering for <strong>"${campaign.title}"</strong>.</p>
-          <p>Thank you for letting us know! We hope to see you support our future campaigns when you are available.</p>
-          <div class="badge">DECLINED</div>
-        </div>
-      </body>
-      </html>
-    `);
+    return await handleVolunteerEmailAction(req, res, 'decline');
   } catch (error) {
-    console.error('Error cancelling campaign volunteering:', error);
-    res.status(500).send('<h1>Server Error</h1><p>An unexpected error occurred. Please try again later.</p>');
+    console.error('Error declining campaign volunteering:', error.message);
+    res.status(500).send('<h1>Server Error</h1><p>An unexpected error occurred.</p>');
   }
 };
 
@@ -1531,14 +1178,19 @@ const updateCampaignProgress = async (req, res) => {
       return res.status(404).json({ error: 'Campaign not found' });
     }
 
-    // Authorize (creator or partner)
-    if (campaign.createdBy !== userId) {
+    // Authorize (campaign partner staff, creator, or admin)
+    if (!canManagePartnerResource(req.user, campaign.partnerId) && campaign.createdBy !== userId) {
       return res.status(403).json({ error: 'Unauthorized to update this campaign progress' });
     }
 
     const dataToUpdate = {};
-    if (raisedAmount !== undefined) {
-      dataToUpdate.raisedAmount = parseFloat(raisedAmount);
+    // Only ADMIN can directly overwrite financial totals
+    if (raisedAmount !== undefined && isAdmin(req.user)) {
+      const parsed = Number(raisedAmount);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        return res.status(400).json({ error: 'raisedAmount must be a non-negative number' });
+      }
+      dataToUpdate.raisedAmount = parsed;
     }
 
     if (newUpdate) {

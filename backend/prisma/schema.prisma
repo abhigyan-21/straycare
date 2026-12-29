@@ -23,7 +23,8 @@ model User {
   emailOtpExpiry     DateTime?
   isEmailVerified    Boolean             @default(false)
   isPhoneVerified    Boolean             @default(true)
-  fcmToken           String?
+  fcmToken                 String?
+  pushNotificationsEnabled Boolean             @default(true)
   phone              String              @unique
   phoneOtp           String?
   phoneOtpExpiry     DateTime?

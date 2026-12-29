@@ -56,6 +56,9 @@ apiClient.interceptors.request.use(
   (error) => Promise.reject(error)
 );
 
+// Single-flight refresh promise prevents concurrent 401s from racing rotated refresh tokens
+let refreshInFlight = null;
+
 // Response interceptor to handle token refresh
 apiClient.interceptors.response.use(
   (response) => response,
@@ -66,33 +69,36 @@ apiClient.interceptors.response.use(
     if (error.response?.status === 401 && !originalRequest._retry) {
       originalRequest._retry = true;
       try {
-        // Read refresh token from localStorage to avoid circular dependency
-        let refreshToken = null;
-        const state = localStorage.getItem('straycare_user');
-        if (state) {
-          const parsed = JSON.parse(state);
-          refreshToken = parsed.state?.refreshToken;
+        if (!refreshInFlight) {
+          refreshInFlight = (async () => {
+            let refreshToken = null;
+            const state = localStorage.getItem('straycare_user');
+            if (state) {
+              const parsed = JSON.parse(state);
+              refreshToken = parsed.state?.refreshToken;
+            }
+            if (!refreshToken) {
+              throw new Error('No refresh token available');
+            }
+            const response = await axios.post(`${API_BASE_URL}/auth/refresh`, { refreshToken });
+            const { token: newToken, refreshToken: newRefreshToken } = response.data;
+            const { useAuthStore } = await import('../store/authStore');
+            if (useAuthStore.getState().setTokens) {
+              useAuthStore.getState().setTokens(newToken, newRefreshToken);
+            } else {
+              useAuthStore.getState().setToken(newToken);
+            }
+            return newToken;
+          })().finally(() => {
+            refreshInFlight = null;
+          });
         }
 
-        if (refreshToken) {
-          // Request a new token using standard axios to avoid interceptor loop
-          const response = await axios.post(`${API_BASE_URL}/auth/refresh`, { refreshToken });
-          const newToken = response.data.token;
-
-          // Dynamically import store to update state reactively
-          const { useAuthStore } = await import('../store/authStore');
-          useAuthStore.getState().setToken(newToken);
-
-          // Retry original request with new token
-          originalRequest.headers.Authorization = `Bearer ${newToken}`;
-          return axios(originalRequest);
-        } else {
-          console.warn('No refresh token available, logging out.');
-          const { useAuthStore } = await import('../store/authStore');
-          useAuthStore.getState().logout();
-        }
+        const newToken = await refreshInFlight;
+        originalRequest.headers.Authorization = `Bearer ${newToken}`;
+        return axios(originalRequest);
       } catch (refreshError) {
-        console.error('Session expired, logging out:', refreshError);
+        console.error('Session expired, logging out:', refreshError.message);
         const { useAuthStore } = await import('../store/authStore');
         useAuthStore.getState().logout();
       }

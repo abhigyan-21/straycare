@@ -1,10 +1,19 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Helmet } from 'react-helmet-async';
-import { Plus, Mic, CheckCircle, AlertTriangle } from 'lucide-react';
+import { Plus, CheckCircle, AlertTriangle } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import '../../styles/user/Emergency.css';
 import { useAuthStore } from '../../store/authStore';
+import { useRescueStore } from '../../store/rescueStore';
 import apiClient from '../../services/api';
+import EmergencyImageAssessmentPreview from '../../components/EmergencyImageAssessmentPreview';
+
+const MANUAL_VERIFICATION_STATUSES = new Set([
+    'INSUFFICIENT_INFORMATION',
+    'FAILED',
+    'TIMEOUT',
+    'API_UNAVAILABLE',
+]);
 
 function Emergency({ openAuthModal }) {
     const navigate = useNavigate();
@@ -20,9 +29,21 @@ function Emergency({ openAuthModal }) {
     const [reporterEmail, setReporterEmail] = useState('');
     const [errorMessage, setErrorMessage] = useState('');
 
+    // Pre-submission AI validation states
+    const [isAnalyzing, setIsAnalyzing] = useState(false);
+    const [assessmentData, setAssessmentData] = useState(null);
+    const [assessmentId, setAssessmentId] = useState(null);
+    const [assessmentStatus, setAssessmentStatus] = useState(null);
+    const [assessmentExpiresAt, setAssessmentExpiresAt] = useState(null);
+    const [isExpired, setIsExpired] = useState(false);
+    const [manualVerificationConfirmed, setManualVerificationConfirmed] = useState(false);
+
+    const analysisSeqRef = useRef(0);
+    const abortControllerRef = useRef(null);
+    const fileInputRef = useRef(null);
+
     useEffect(() => {
         if (isLoggedIn && user) {
-            // eslint-disable-next-line react-hooks/set-state-in-effect
             setReporterName(user.name || '');
             setReporterPhone(user.phone || user.contact || '');
             setReporterEmail(user.email || '');
@@ -51,10 +72,43 @@ function Emergency({ openAuthModal }) {
                 }
             );
         } else {
-            // eslint-disable-next-line react-hooks/set-state-in-effect
             setLocation('Geolocation not supported by browser');
         }
     }, []);
+
+    // Track 15-minute assessment expiration
+    useEffect(() => {
+        if (!assessmentExpiresAt) return undefined;
+        const msLeft = new Date(assessmentExpiresAt).getTime() - Date.now();
+        if (msLeft <= 0) {
+            setIsExpired(true);
+            return undefined;
+        }
+        const timer = setTimeout(() => setIsExpired(true), msLeft);
+        return () => clearTimeout(timer);
+    }, [assessmentExpiresAt]);
+
+    // Cancel any in-flight analysis on unmount
+    useEffect(() => {
+        return () => {
+            if (abortControllerRef.current) abortControllerRef.current.abort();
+        };
+    }, []);
+
+    const resetAnalysisState = () => {
+        if (abortControllerRef.current) {
+            abortControllerRef.current.abort();
+            abortControllerRef.current = null;
+        }
+        analysisSeqRef.current += 1;
+        setIsAnalyzing(false);
+        setAssessmentData(null);
+        setAssessmentId(null);
+        setAssessmentStatus(null);
+        setAssessmentExpiresAt(null);
+        setIsExpired(false);
+        setManualVerificationConfirmed(false);
+    };
 
     const compressImage = (file, maxWidth = 1024, maxHeight = 1024, quality = 0.75) => {
         return new Promise((resolve, reject) => {
@@ -73,11 +127,9 @@ function Emergency({ openAuthModal }) {
                             height = Math.round((height * maxWidth) / width);
                             width = maxWidth;
                         }
-                    } else {
-                        if (height > maxHeight) {
-                            width = Math.round((width * maxHeight) / height);
-                            height = maxHeight;
-                        }
+                    } else if (height > maxHeight) {
+                        width = Math.round((width * maxHeight) / height);
+                        height = maxHeight;
                     }
 
                     canvas.width = width;
@@ -95,28 +147,107 @@ function Emergency({ openAuthModal }) {
         });
     };
 
-    const handleImageChange = async (e) => {
-        const file = e.target.files[0];
-        if (file) {
-            try {
-                setErrorMessage('');
-                const compressedDataUrl = await compressImage(file);
-                setImagePreview(compressedDataUrl);
-            } catch (err) {
-                console.error("Error compressing image:", err);
-                setErrorMessage("Failed to process image. Please try again.");
+    const runPreSubmissionAnalysis = async (dataUrl) => {
+        if (!isLoggedIn) {
+            setErrorMessage('Please sign in to analyze and submit an emergency report.');
+            return;
+        }
+
+        if (abortControllerRef.current) abortControllerRef.current.abort();
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+        const seq = ++analysisSeqRef.current;
+
+        setIsAnalyzing(true);
+        setErrorMessage('');
+        setAssessmentData({ status: 'PENDING' });
+        setAssessmentId(null);
+        setAssessmentStatus(null);
+        setAssessmentExpiresAt(null);
+        setIsExpired(false);
+        setManualVerificationConfirmed(false);
+
+        try {
+            const response = await apiClient.post(
+                '/reports/analyze-image',
+                { image: dataUrl },
+                { signal: controller.signal }
+            );
+            // Ignore stale response if user replaced/removed the image
+            if (seq !== analysisSeqRef.current) return;
+
+            const data = response.data;
+            setAssessmentId(data.assessmentId || null);
+            setAssessmentStatus(data.status);
+            setAssessmentData(data.assessment || { status: data.status });
+            setAssessmentExpiresAt(data.expiresAt || null);
+        } catch (err) {
+            if (err.name === 'CanceledError' || err.code === 'ERR_CANCELED') return;
+            if (seq !== analysisSeqRef.current) return;
+
+            const msg = err.response?.data?.error || 'AI visual screening is temporarily unavailable.';
+            if (err.response?.status === 400 || err.response?.status === 413) {
+                setAssessmentData(null);
+                setAssessmentStatus(null);
+                setErrorMessage(msg);
+            } else {
+                setAssessmentStatus('API_UNAVAILABLE');
+                setAssessmentData({
+                    status: 'API_UNAVAILABLE',
+                    message: `${msg} You can still submit with manual verification.`,
+                });
+            }
+        } finally {
+            if (seq === analysisSeqRef.current) {
+                setIsAnalyzing(false);
             }
         }
     };
+
+    const handleImageChange = async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+
+        if (!['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(file.type)) {
+            setErrorMessage('Only JPEG, PNG, WEBP, or GIF images are supported.');
+            return;
+        }
+
+        try {
+            setErrorMessage('');
+            resetAnalysisState();
+            const compressedDataUrl = await compressImage(file);
+            setImagePreview(compressedDataUrl);
+            await runPreSubmissionAnalysis(compressedDataUrl);
+        } catch (err) {
+            console.error("Error compressing image:", err);
+            setErrorMessage("Failed to process image. Please try again.");
+        }
+    };
+
+    const handleRemoveImage = () => {
+        resetAnalysisState();
+        setImagePreview(null);
+        setErrorMessage('');
+        if (fileInputRef.current) fileInputRef.current.value = '';
+    };
+
+    const requiresManualVerification = MANUAL_VERIFICATION_STATUSES.has(assessmentStatus);
+    const isNonAnimal = assessmentStatus === 'NON_ANIMAL';
+    const isSubmitBlocked =
+        isReporting ||
+        isAnalyzing ||
+        !imagePreview ||
+        isNonAnimal ||
+        isExpired ||
+        (requiresManualVerification && !manualVerificationConfirmed);
 
     const handleSubmit = async (e) => {
         e.preventDefault();
 
         if (!isLoggedIn) {
             alert("Please sign in or register to report an emergency.");
-            if (openAuthModal) {
-                openAuthModal('signin');
-            }
+            if (openAuthModal) openAuthModal('signin');
             return;
         }
 
@@ -126,7 +257,22 @@ function Emergency({ openAuthModal }) {
             setErrorMessage("Please upload a picture of the animal/situation.");
             return;
         }
-
+        if (isAnalyzing) {
+            setErrorMessage("Please wait for image analysis to complete.");
+            return;
+        }
+        if (isNonAnimal) {
+            setErrorMessage("No animal was detected in this image. Please upload a clear animal photograph.");
+            return;
+        }
+        if (isExpired) {
+            setErrorMessage("Your image analysis expired. Please click Re-analyze before submitting.");
+            return;
+        }
+        if (requiresManualVerification && !manualVerificationConfirmed) {
+            setErrorMessage("Please confirm manual verification to submit this emergency report.");
+            return;
+        }
         if (!descriptionVal || !descriptionVal.trim()) {
             setErrorMessage("Please write a brief description of the emergency.");
             return;
@@ -136,20 +282,31 @@ function Emergency({ openAuthModal }) {
         setErrorMessage('');
 
         try {
-            // Post emergency report to the backend API
             const response = await apiClient.post('/reports', {
                 locationLat: coordinates.lat,
                 locationLng: coordinates.lon,
-                description: descriptionVal,
-                mediaUrls: [imagePreview]
+                description: descriptionVal.trim(),
+                mediaUrls: [imagePreview],
+                assessmentId: assessmentId || undefined,
+                manualVerificationConfirmed: requiresManualVerification ? manualVerificationConfirmed : false,
             });
+
+            if (response?.data?.id) {
+                useRescueStore.getState().upsertActiveRescue(response.data, 'user');
+            }
 
             setTimeout(() => {
                 navigate(`/live-track/${response.data.id}`);
-            }, 1000);
+            }, 800);
         } catch (err) {
-            console.error("Error submitting report to API:", err);
-            setErrorMessage("Could not report, please try again.");
+            const msg = err.response?.data?.error || "Could not report, please try again.";
+            const code = err.response?.data?.code;
+            if (code === 'ASSESSMENT_EXPIRED') setIsExpired(true);
+            if (code === 'NON_ANIMAL') {
+                setAssessmentStatus('NON_ANIMAL');
+                if (err.response?.data?.assessment) setAssessmentData(err.response.data.assessment);
+            }
+            setErrorMessage(msg);
             setIsReporting(false);
         }
     };
@@ -174,28 +331,49 @@ function Emergency({ openAuthModal }) {
             </Helmet>
             <p className="emergency-title">Report for adoption or rescue</p>
             <div className="emergency-page">
-                <div className={`emergency-left ${imagePreview ? 'has-image' : ''}`}>
-                    {imagePreview ? (
-                        <img src={imagePreview} alt="Emergency Upload" className="uploaded-image" />
-                    ) : (
-                        <Plus className="upload-icon" strokeWidth={1} />
-                    )}
-                    <input
-                        type="file"
-                        accept="image/*"
-                        className="upload-input"
-                        onChange={handleImageChange}
-                        aria-label="Upload emergency picture"
+                {imagePreview ? (
+                    <EmergencyImageAssessmentPreview
+                        imageSrc={imagePreview}
+                        aiData={assessmentData}
+                        isAnalyzing={isAnalyzing}
+                        isExpired={isExpired}
+                        onReanalyze={() => runPreSubmissionAnalysis(imagePreview)}
+                        onRemove={handleRemoveImage}
                     />
-                </div>
+                ) : (
+                    <div className="emergency-left">
+                        <Plus className="upload-icon" strokeWidth={1} />
+                        <input
+                            ref={fileInputRef}
+                            type="file"
+                            accept="image/jpeg,image/png,image/webp,image/gif"
+                            className="upload-input"
+                            onChange={handleImageChange}
+                            aria-label="Upload emergency picture"
+                        />
+                    </div>
+                )}
 
                 <div className="emergency-right">
-                    <form onSubmit={handleSubmit} style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: '30px' }}>
+                    <form onSubmit={handleSubmit} style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: '20px' }}>
                         {errorMessage && (
                             <div className="emergency-error-message" style={{ color: '#e74c3c', padding: '12px 16px', background: '#fdf2f2', border: '1px solid #fde2e2', borderRadius: '12px', fontWeight: '600', textAlign: 'center', fontSize: '0.95rem', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}>
                                 <AlertTriangle size={18} /> {errorMessage}
                             </div>
                         )}
+
+                        {imagePreview && requiresManualVerification && !isExpired && (
+                            <label style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', padding: '12px 14px', borderRadius: '12px', background: '#fffbeb', border: '1px solid #fde68a', color: '#78350f', fontSize: '0.88rem', cursor: 'pointer' }}>
+                                <input
+                                    type="checkbox"
+                                    checked={manualVerificationConfirmed}
+                                    onChange={(e) => setManualVerificationConfirmed(e.target.checked)}
+                                    style={{ marginTop: '3px' }}
+                                />
+                                <span>I confirm this is a real animal emergency requiring manual verification by rescuers.</span>
+                            </label>
+                        )}
+
                         <div className="description-box">
                             <textarea
                                 placeholder="Describe the emergency in brief"
@@ -242,7 +420,14 @@ function Emergency({ openAuthModal }) {
                         </div>
 
                         <div className="report-button-container">
-                            <button type="submit" className="report-btn">report</button>
+                            <button
+                                type="submit"
+                                className="report-btn"
+                                disabled={isSubmitBlocked}
+                                style={{ opacity: isSubmitBlocked ? 0.55 : 1, cursor: isSubmitBlocked ? 'not-allowed' : 'pointer' }}
+                            >
+                                {isAnalyzing ? 'analyzing...' : 'report'}
+                            </button>
                         </div>
                     </form>
                 </div>

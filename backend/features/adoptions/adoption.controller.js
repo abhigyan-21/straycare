@@ -1,6 +1,7 @@
 const prisma = require('../../db/prisma');
 const { sendEmail } = require('../../services/email.service');
 const { cloudinary } = require('../../utils/cloudinary');
+const { escapeHtml } = require('../../utils/escapeHtml');
 
 const mapPetData = (pet) => {
   if (!pet) return null;
@@ -343,7 +344,7 @@ const submitAdoptionRequest = async (req, res) => {
       },
     });
 
-    if (pet.owner && pet.owner.fcmToken) {
+    if (pet.owner && pet.owner.pushNotificationsEnabled !== false && pet.owner.fcmToken) {
       const { sendPushNotification } = require('../../utils/firebase');
       sendPushNotification(
         pet.owner.fcmToken,
@@ -492,8 +493,8 @@ const updateRequestStatus = async (req, res) => {
         html: `
           <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e0e0e0; border-radius: 8px;">
             <h2 style="color: #2f855a; text-align: center; border-bottom: 2px solid #e2e8f0; padding-bottom: 10px;">Adoption Request Approved! 🎉</h2>
-            <p>Dear ${request.user.name},</p>
-            <p>We are absolutely thrilled to inform you that your request to adopt <strong>${request.pet.name || 'Unnamed'}</strong> (ID: <code>${request.pet.id}</code>) has been <strong>Approved</strong>!</p>
+            <p>Dear ${escapeHtml(request.user.name)},</p>
+            <p>We are absolutely thrilled to inform you that your request to adopt <strong>${escapeHtml(request.pet.name || 'Unnamed')}</strong> (ID: <code>${escapeHtml(request.pet.id)}</code>) has been <strong>Approved</strong>!</p>
             <p>Our team or the coordinator will get in touch with you shortly to finalize the adoption process and arrange for the pick-up/handover.</p>
             <div style="background-color: #f0fff4; padding: 15px; border-radius: 6px; margin: 20px 0; border-left: 4px solid #38a169;">
               <p style="margin: 0; color: #276749; font-weight: bold;">Congratulations on welcoming your new furry family member!</p>
@@ -544,8 +545,8 @@ const updateRequestStatus = async (req, res) => {
     
     <!-- Content -->
     <div style="padding:30px;">
-        <p>Dear ${request.user.name},</p>
-        <p>Thank you for your interest in adopting <strong>${request.pet.name || 'Unnamed Pet'}</strong> (ID: <code>${request.pet.id}</code>). </p>
+        <p>Dear ${escapeHtml(request.user.name)},</p>
+        <p>Thank you for your interest in adopting <strong>${escapeHtml(request.pet.name || 'Unnamed Pet')}</strong> (ID: <code>${escapeHtml(request.pet.id)}</code>). </p>
         
         <p>After careful consideration, we regret to inform you that your adoption application has not been approved at this time.</p>
         
@@ -606,7 +607,7 @@ const updateRequestStatus = async (req, res) => {
         html: `
           <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e0e0e0; border-radius: 8px;">
             <h2 style="color: #2b6cb0; text-align: center; border-bottom: 2px solid #e2e8f0; padding-bottom: 10px;">Adoption Interview Scheduled!</h2>
-            <p>Dear ${request.user.name},</p>
+            <p>Dear ${escapeHtml(request.user.name)},</p>
             <p>We are pleased to inform you that an interview has been scheduled or updated for your adoption request.</p>
             
             <div style="background-color: #f7fafc; padding: 15px; border-radius: 6px; margin: 20px 0;">
@@ -614,19 +615,19 @@ const updateRequestStatus = async (req, res) => {
               <table style="width: 100%; border-collapse: collapse;">
                 <tr>
                   <td style="padding: 6px 0; font-weight: bold; width: 140px; color: #4a5568;">Center Name:</td>
-                  <td style="padding: 6px 0; color: #2d3748;">${centerName}</td>
+                  <td style="padding: 6px 0; color: #2d3748;">${escapeHtml(centerName)}</td>
                 </tr>
                 <tr>
                   <td style="padding: 6px 0; font-weight: bold; color: #4a5568;">Location:</td>
-                  <td style="padding: 6px 0; color: #2d3748;">${centerAddress}</td>
+                  <td style="padding: 6px 0; color: #2d3748;">${escapeHtml(centerAddress)}</td>
                 </tr>
                 <tr>
                   <td style="padding: 6px 0; font-weight: bold; color: #4a5568;">Date:</td>
-                  <td style="padding: 6px 0; color: #2d3748;">${formattedDate}</td>
+                  <td style="padding: 6px 0; color: #2d3748;">${escapeHtml(formattedDate)}</td>
                 </tr>
                 <tr>
                   <td style="padding: 6px 0; font-weight: bold; color: #4a5568;">Time:</td>
-                  <td style="padding: 6px 0; color: #2d3748;">${interviewTime || 'Scheduled Time'}</td>
+                  <td style="padding: 6px 0; color: #2d3748;">${escapeHtml(interviewTime || 'Scheduled Time')}</td>
                 </tr>
               </table>
             </div>
@@ -636,11 +637,11 @@ const updateRequestStatus = async (req, res) => {
               <table style="width: 100%; border-collapse: collapse;">
                 <tr>
                   <td style="padding: 6px 0; font-weight: bold; width: 140px; color: #4a5568;">Pet Name:</td>
-                  <td style="padding: 6px 0; color: #2d3748;">${request.pet.name || 'Unnamed'}</td>
+                  <td style="padding: 6px 0; color: #2d3748;">${escapeHtml(request.pet.name || 'Unnamed')}</td>
                 </tr>
                 <tr>
                   <td style="padding: 6px 0; font-weight: bold; color: #4a5568;">Pet ID:</td>
-                  <td style="padding: 6px 0; color: #2d3748;"><code>${request.pet.id}</code></td>
+                  <td style="padding: 6px 0; color: #2d3748;"><code>${escapeHtml(request.pet.id)}</code></td>
                 </tr>
               </table>
             </div>
@@ -668,7 +669,7 @@ const updateRequestStatus = async (req, res) => {
           html: `
             <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e0e0e0; border-radius: 8px;">
               <h2 style="color: #2b6cb0; text-align: center; border-bottom: 2px solid #e2e8f0; padding-bottom: 10px;">Adoption Interview Confirmation</h2>
-              <p>Dear ${request.pet.owner.name},</p>
+              <p>Dear ${escapeHtml(request.pet.owner.name)},</p>
               <p>An interview has been scheduled or updated for a pet you listed for adoption.</p>
               
               <div style="background-color: #fffaf0; padding: 15px; border-radius: 6px; margin: 20px 0; border-left: 4px solid #dd6b20;">
@@ -676,15 +677,15 @@ const updateRequestStatus = async (req, res) => {
                 <table style="width: 100%; border-collapse: collapse;">
                   <tr>
                     <td style="padding: 6px 0; font-weight: bold; width: 140px; color: #4a5568;">Name:</td>
-                    <td style="padding: 6px 0; color: #2d3748;">${request.user.name}</td>
+                    <td style="padding: 6px 0; color: #2d3748;">${escapeHtml(request.user.name)}</td>
                   </tr>
                   <tr>
                     <td style="padding: 6px 0; font-weight: bold; color: #4a5568;">Email:</td>
-                    <td style="padding: 6px 0; color: #2d3748;">${request.user.email}</td>
+                    <td style="padding: 6px 0; color: #2d3748;">${escapeHtml(request.user.email)}</td>
                   </tr>
                   <tr>
                     <td style="padding: 6px 0; font-weight: bold; color: #4a5568;">Contact/Phone:</td>
-                    <td style="padding: 6px 0; color: #2d3748;">${adopterContact}</td>
+                    <td style="padding: 6px 0; color: #2d3748;">${escapeHtml(adopterContact)}</td>
                   </tr>
                 </table>
               </div>
@@ -694,19 +695,19 @@ const updateRequestStatus = async (req, res) => {
                 <table style="width: 100%; border-collapse: collapse;">
                   <tr>
                     <td style="padding: 6px 0; font-weight: bold; width: 140px; color: #4a5568;">Center Name:</td>
-                    <td style="padding: 6px 0; color: #2d3748;">${centerName}</td>
+                    <td style="padding: 6px 0; color: #2d3748;">${escapeHtml(centerName)}</td>
                   </tr>
                   <tr>
                     <td style="padding: 6px 0; font-weight: bold; color: #4a5568;">Location:</td>
-                    <td style="padding: 6px 0; color: #2d3748;">${centerAddress}</td>
+                    <td style="padding: 6px 0; color: #2d3748;">${escapeHtml(centerAddress)}</td>
                   </tr>
                   <tr>
                     <td style="padding: 6px 0; font-weight: bold; color: #4a5568;">Date:</td>
-                    <td style="padding: 6px 0; color: #2d3748;">${formattedDate}</td>
+                    <td style="padding: 6px 0; color: #2d3748;">${escapeHtml(formattedDate)}</td>
                   </tr>
                   <tr>
                     <td style="padding: 6px 0; font-weight: bold; color: #4a5568;">Time:</td>
-                    <td style="padding: 6px 0; color: #2d3748;">${interviewTime || 'Scheduled Time'}</td>
+                    <td style="padding: 6px 0; color: #2d3748;">${escapeHtml(interviewTime || 'Scheduled Time')}</td>
                   </tr>
                 </table>
               </div>
@@ -716,11 +717,11 @@ const updateRequestStatus = async (req, res) => {
                 <table style="width: 100%; border-collapse: collapse;">
                   <tr>
                     <td style="padding: 6px 0; font-weight: bold; width: 140px; color: #4a5568;">Pet Name:</td>
-                    <td style="padding: 6px 0; color: #2d3748;">${request.pet.name || 'Unnamed'}</td>
+                    <td style="padding: 6px 0; color: #2d3748;">${escapeHtml(request.pet.name || 'Unnamed')}</td>
                   </tr>
                   <tr>
                     <td style="padding: 6px 0; font-weight: bold; color: #4a5568;">Pet ID:</td>
-                    <td style="padding: 6px 0; color: #2d3748;"><code>${request.pet.id}</code></td>
+                    <td style="padding: 6px 0; color: #2d3748;"><code>${escapeHtml(request.pet.id)}</code></td>
                   </tr>
                 </table>
               </div>
@@ -806,8 +807,8 @@ const updatePet = async (req, res) => {
             html: `
               <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e0e0e0; border-radius: 8px;">
                 <h2 style="color: #c53030; text-align: center; border-bottom: 2px solid #e2e8f0; padding-bottom: 10px;">Adoption Listing Update</h2>
-                <p>Dear ${reqObj.user.name},</p>
-                <p>We are writing to inform you that the adoption listing for <strong>${pet.name || 'Unnamed Pet'}</strong> is no longer available, and the pet has been removed from the platform.</p>
+                <p>Dear ${escapeHtml(reqObj.user.name)},</p>
+                <p>We are writing to inform you that the adoption listing for <strong>${escapeHtml(pet.name || 'Unnamed Pet')}</strong> is no longer available, and the pet has been removed from the platform.</p>
                 <p>As a result, your adoption application has been automatically cancelled. We apologize for any inconvenience this may cause and encourage you to explore other pets that are still looking for a loving home.</p>
                 <p style="margin-top: 20px; font-weight: bold; color: #4a5568;">Best regards,<br/>The Furzo Team</p>
               </div>

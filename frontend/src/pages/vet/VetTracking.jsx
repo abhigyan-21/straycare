@@ -1,7 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Helmet } from 'react-helmet-async';
 import { useParams, useNavigate } from 'react-router-dom';
-import { MapContainer, TileLayer, Marker, Popup, Polyline, useMap } from 'react-leaflet';
+import { MapContainer, Marker, Popup, Polyline } from 'react-leaflet';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { User, Phone, MapPin, Ambulance, Info, ArrowLeft, FileText } from 'lucide-react';
@@ -9,6 +9,17 @@ import '../../styles/vet/VetTracking.css';
 import apiClient, { getPartner } from '../../services/api';
 import ActionLoader from '../../components/ActionLoader';
 import AIVisionInsights from '../../components/AIVisionInsights';
+import {
+  extractCoords,
+  fetchOsrmRoute,
+  hasMovedSignificantly,
+  normalizeCoords,
+} from '../../utils/mapHelpers';
+import {
+  MapRecenter,
+  MapResizeHandler,
+  ResilientTileLayer,
+} from '../../components/map/TrackingMapLayers';
 
 // Icons
 import ambulanceImg from '../../assets/images/ambulance.webp';
@@ -24,11 +35,13 @@ function VetTracking() {
   const navigate = useNavigate();
 
   const [report, setReport] = useState(null);
-  const [rescuerPos, setRescuerPos] = useState([30.7200, 76.7600]);
-  const [hospitalPos, setHospitalPos] = useState([30.7500, 76.8000]);
+  const [rescuerPos, setRescuerPos] = useState(null);
+  const [hospitalPos, setHospitalPos] = useState(null);
   const [route, setRoute] = useState([]);
-  const [eta, setEta] = useState(12);
+  const [routeUnavailable, setRouteUnavailable] = useState(false);
+  const [eta, setEta] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
+  const lastRoutedPosRef = useRef(null);
 
   useEffect(() => {
     const fetchReport = async () => {
@@ -36,24 +49,25 @@ function VetTracking() {
         const response = await apiClient.get(`/reports/${id}`);
         const data = response.data;
         const partner = getPartner(data);
+        const reportCoords = extractCoords(data);
+
         setReport({
           id: data.id.substring(0, 8).toUpperCase(),
           type: data.pet?.breed || 'Stray Animal',
           description: data.description,
-          location: [data.locationLat, data.locationLng],
+          location: reportCoords,
           reporter: data.reporter?.name || 'Anonymous',
           contact: data.reporter?.contact || 'N/A',
           status: data.status,
-          rescuer: data.rescuer
+          rescuer: data.rescuer,
+          aiVisionData: data.aiVisionData || null,
         });
 
-        if (data.rescuerLat && data.rescuerLng) {
-          setRescuerPos([data.rescuerLat, data.rescuerLng]);
-        }
+        const liveRescuerCoords = normalizeCoords(data.rescuerLat, data.rescuerLng);
+        setRescuerPos(liveRescuerCoords);
 
-        if (partner?.lat && partner?.lng) {
-          setHospitalPos([partner.lat, partner.lng]);
-        }
+        const partnerCoords = normalizeCoords(partner?.lat, partner?.lng);
+        setHospitalPos(partnerCoords);
       } catch (err) {
         console.error("Failed to fetch live report tracking details:", err);
       } finally {
@@ -64,26 +78,48 @@ function VetTracking() {
   }, [id]);
 
   useEffect(() => {
-    if (!report) return;
+    if (!report?.location || !rescuerPos) {
+      setRoute([]);
+      setRouteUnavailable(false);
+      return;
+    }
+
+    if (
+      lastRoutedPosRef.current &&
+      !hasMovedSignificantly(lastRoutedPosRef.current, rescuerPos, 0.1)
+    ) {
+      return;
+    }
+
+    const controller = new AbortController();
+    let cancelled = false;
 
     const fetchRoute = async () => {
-      const start = rescuerPos;
-      const end = report.location;
-      try {
-        const url = `https://router.project-osrm.org/route/v1/driving/${start[1]},${start[0]};${end[1]},${end[0]}?overview=full&geometries=geojson`;
-        const res = await fetch(url);
-        const data = await res.json();
-        if (data.routes && data.routes[0]) {
-          const coords = data.routes[0].geometry.coordinates.map(c => [c[1], c[0]]);
-          setRoute(coords);
-          setEta(Math.ceil(data.routes[0].duration / 60));
+      setRouteUnavailable(false);
+      const result = await fetchOsrmRoute(rescuerPos, report.location, {
+        timeoutMs: 8000,
+        signal: controller.signal,
+      });
+      if (cancelled) return;
+
+      if (result) {
+        lastRoutedPosRef.current = rescuerPos;
+        setRoute(result.coords);
+        if (result.durationMins !== null) {
+          setEta(result.durationMins);
         }
-      } catch (err) {
-        console.error("Routing error:", err);
+      } else {
+        setRoute([]);
+        setRouteUnavailable(true);
       }
     };
     fetchRoute();
-  }, [report, rescuerPos]);
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [report?.location, rescuerPos]);
 
   if (isLoading) {
     return <ActionLoader message="Syncing GPS tracking coordinates..." />;
@@ -129,7 +165,7 @@ function VetTracking() {
           <div className="tracking-sidebar">
             <div className="eta-card">
               <span className="eta-label">Estimated Time to Arrival</span>
-              <span className="eta-value">{eta} mins</span>
+              <span className="eta-value">{eta !== null ? `${eta} mins` : '—'}</span>
             </div>
             <div className="tracking-card">
               <h3 className="card-title"><Ambulance size={18} /> Driver Details</h3>
@@ -175,11 +211,6 @@ function VetTracking() {
                     <span className="value">{report.description}</span>
                   </div>
                 </div>
-                {report.aiVisionData && (
-                  <div style={{ marginLeft: '24px', marginRight: '8px', marginBottom: '12px' }}>
-                    <AIVisionInsights aiData={report.aiVisionData} />
-                  </div>
-                )}
                 <div className="info-row">
                   <User size={16} />
                   <div>
@@ -188,54 +219,64 @@ function VetTracking() {
                   </div>
                 </div>
               </div>
+              {report.aiVisionData && (
+                <div style={{ width: '100%', marginTop: '12px' }}>
+                  <AIVisionInsights aiData={report.aiVisionData} defaultExpanded={true} />
+                </div>
+              )}
             </div>
           </div>
 
           {/* Map View */}
           <div className="map-wrapper">
-            <MapContainer center={rescuerPos} zoom={14} style={{ height: '100%', width: '100%' }}>
-              <TileLayer
-                url="https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png"
-                attribution='&copy; CARTO'
-              />
+            {!(rescuerPos || report.location || hospitalPos) ? (
+              <div className="vet-map-fallback">
+                Live GPS coordinates are unavailable for this report.
+              </div>
+            ) : (
+              <>
+                {routeUnavailable && (
+                  <div className="vet-route-notice">
+                    Route unavailable — showing live markers only.
+                  </div>
+                )}
+                <MapContainer
+                  center={rescuerPos || report.location || hospitalPos}
+                  zoom={14}
+                  style={{ height: '100%', width: '100%' }}
+                >
+                  <ResilientTileLayer />
+                  <MapResizeHandler />
 
-              {route.length > 0 && (
-                <Polyline positions={route} color="#2196F3" weight={6} dashArray="1, 10" />
-              )}
+                  {route.length > 0 && (
+                    <Polyline positions={route} color="#2196F3" weight={6} dashArray="1, 10" />
+                  )}
 
-              <Marker position={report.location} icon={strayIcon}>
-                <Popup>Stray Animal Location</Popup>
-              </Marker>
-              <Marker position={hospitalPos} icon={hospitalIcon}>
-                <Popup>Your Clinic</Popup>
-              </Marker>
-              <Marker position={rescuerPos} icon={ambulanceIcon}>
-                <Popup>Driver Location</Popup>
-              </Marker>
+                  {report.location && (
+                    <Marker position={report.location} icon={strayIcon}>
+                      <Popup>Stray Animal Location</Popup>
+                    </Marker>
+                  )}
+                  {hospitalPos && (
+                    <Marker position={hospitalPos} icon={hospitalIcon}>
+                      <Popup>Your Clinic</Popup>
+                    </Marker>
+                  )}
+                  {rescuerPos && (
+                    <Marker position={rescuerPos} icon={ambulanceIcon}>
+                      <Popup>Driver Location</Popup>
+                    </Marker>
+                  )}
 
-              <MapRecenter center={rescuerPos} />
-            </MapContainer>
+                  <MapRecenter center={rescuerPos || report.location || hospitalPos} duration={0.5} />
+                </MapContainer>
+              </>
+            )}
           </div>
         </div>
       </div>
     </>
   );
-}
-
-function MapRecenter({ center }) {
-  const map = useMap();
-
-  useEffect(() => {
-    setTimeout(() => {
-      map.invalidateSize();
-    }, 100);
-  }, [map]);
-
-  useEffect(() => {
-    map.panTo(center, { animate: true, duration: 0.5 });
-  }, [center, map]);
-
-  return null;
 }
 
 export default VetTracking;

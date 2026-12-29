@@ -1,5 +1,21 @@
 require('dotenv').config();
+const jwt = require('jsonwebtoken');
 const prisma = require('./db/prisma');
+const {
+  sanitizeReportForBroadcast,
+  isAuthorizedReportParticipant,
+  isValidLatLng,
+} = require('./utils/serializers');
+
+// Fail securely in production if essential auth secrets are missing
+const REQUIRED_AUTH_SECRETS = ['JWT_SECRET', 'JWT_REFRESH_SECRET', 'OTP_SECRET'];
+if (process.env.NODE_ENV === 'production') {
+  const missing = REQUIRED_AUTH_SECRETS.filter((key) => !process.env[key] || String(process.env[key]).trim().length < 16);
+  if (missing.length > 0) {
+    console.error(`[Startup] Missing or too-short required secrets: ${missing.join(', ')}. Refusing to start.`);
+    process.exit(1);
+  }
+}
 const dns = require('dns');
 if (typeof dns.setDefaultResultOrder === 'function') {
   dns.setDefaultResultOrder('ipv4first');
@@ -10,14 +26,6 @@ const helmet = require('helmet');
 
 // Routes Import
 const chatRoutes = require('./features/chat/chat.route');
-
-// TEMPORARY: Write all console errors to file so we can see what's crashing
-const fs = require('fs');
-const originalConsoleError = console.error;
-console.error = (...args) => {
-  originalConsoleError(...args);
-  fs.appendFileSync('backend-global-error.txt', args.map(a => typeof a === 'object' && a?.stack ? a.stack : String(a)).join(' ') + '\n');
-};
 const authRoutes = require('./features/auth/auth.route');
 const reportRoutes = require('./features/reports/report.route');
 const adoptionRoutes = require('./features/adoptions/adoption.route');
@@ -61,6 +69,8 @@ const RESCUER_NOTIFY_RADIUS_KM = 50;
 
 // In-memory registry: socketId → { userId, lat, lng }
 const rescuerSockets = new Map();
+const socketLastUpdate = new Map(); // socketId -> epoch ms (rate throttle)
+const SOCKET_UPDATE_MIN_INTERVAL_MS = 1000;
 
 function haversineKm(lat1, lng1, lat2, lng2) {
   if (lat1 == null || lng1 == null || lat2 == null || lng2 == null) return Infinity;
@@ -75,56 +85,158 @@ function haversineKm(lat1, lng1, lat2, lng2) {
 }
 
 /**
- * Emit an event to all rescuer sockets that are within RESCUER_NOTIFY_RADIUS_KM
- * of the given report location. Falls back to broadcasting to all registered
- * rescuer sockets if the report has no valid coordinates (edge case).
+ * Emit a sanitized event to authorized rescuer sockets within RESCUER_NOTIFY_RADIUS_KM.
  */
 function emitToNearbyRescuers(event, payload, reportLat, reportLng) {
   const hasCoords = reportLat != null && reportLng != null;
+  const safePayload = (event === 'new-report' || event === 'report-updated')
+    ? sanitizeReportForBroadcast(payload)
+    : payload;
 
   rescuerSockets.forEach(({ lat, lng }, socketId) => {
     if (!hasCoords || haversineKm(reportLat, reportLng, lat, lng) <= RESCUER_NOTIFY_RADIUS_KM) {
-      io.to(socketId).emit(event, payload);
+      io.to(socketId).emit(event, safePayload);
     }
   });
 }
 
-io.on('connection', (socket) => {
-  // Rescuers call this event right after connecting (and after every reconnect)
-  // so the server knows their current position for targeted broadcasts.
-  // Payload: { userId: string, lat: number, lng: number }
-  socket.on('rescuer-register', ({ userId, lat, lng } = {}) => {
-    if (userId && lat != null && lng != null) {
-      rescuerSockets.set(socket.id, { userId, lat: parseFloat(lat), lng: parseFloat(lng) });
-      console.log(`Rescuer registered: userId=${userId} socketId=${socket.id} lat=${lat} lng=${lng}`);
+// Authenticate Socket.io connections using JWT when provided.
+// Unauthenticated connections may ONLY join restricted public status rooms (`track-public-<id>`).
+io.use(async (socket, next) => {
+  try {
+    const rawToken =
+      socket.handshake.auth?.token ||
+      (socket.handshake.headers?.authorization?.startsWith('Bearer ')
+        ? socket.handshake.headers.authorization.split(' ')[1]
+        : null);
+
+    if (!rawToken) {
+      socket.user = null;
+      return next();
     }
+
+    const decoded = jwt.verify(rawToken, process.env.JWT_SECRET);
+    const freshUser = await prisma.user.findUnique({
+      where: { id: decoded.id },
+      select: { id: true, role: true, partnerId: true, status: true },
+    });
+
+    if (!freshUser || freshUser.status === 'Suspended') {
+      return next(new Error('Unauthorized'));
+    }
+
+    socket.user = freshUser;
+    socket.tokenExp = decoded.exp || null;
+    next();
+  } catch {
+    // Reject invalid/expired tokens explicitly so clients can refresh and reconnect
+    return next(new Error('Unauthorized: Invalid or expired token'));
+  }
+});
+
+function isSocketTokenExpired(socket) {
+  return Boolean(socket.tokenExp && Math.floor(Date.now() / 1000) >= socket.tokenExp);
+}
+
+io.on('connection', (socket) => {
+  // Only authenticated RESCUER / ADMIN sockets may register for nearby rescue broadcasts
+  socket.on('rescuer-register', ({ lat, lng } = {}) => {
+    if (!socket.user || isSocketTokenExpired(socket)) {
+      return socket.emit('auth-error', { error: 'Authentication required' });
+    }
+    if (!['RESCUER', 'ADMIN'].includes(socket.user.role)) {
+      return socket.emit('auth-error', { error: 'Forbidden: Rescuer role required' });
+    }
+    if (!isValidLatLng(lat, lng)) {
+      return;
+    }
+    rescuerSockets.set(socket.id, {
+      userId: socket.user.id,
+      lat: parseFloat(lat),
+      lng: parseFloat(lng),
+    });
   });
 
-  // Rescuers call this when their position changes (optional, improves accuracy)
+  // Rescuers call this when their position changes (throttled + validated)
   socket.on('rescuer-update-location', ({ lat, lng } = {}) => {
+    if (!socket.user || isSocketTokenExpired(socket)) return;
+    const now = Date.now();
+    if (now - (socketLastUpdate.get(socket.id) || 0) < SOCKET_UPDATE_MIN_INTERVAL_MS) return;
     const existing = rescuerSockets.get(socket.id);
-    if (existing && lat != null && lng != null) {
+    if (existing && isValidLatLng(lat, lng)) {
+      socketLastUpdate.set(socket.id, now);
       rescuerSockets.set(socket.id, { ...existing, lat: parseFloat(lat), lng: parseFloat(lng) });
     }
   });
 
-  socket.on('join-track', (reportId) => {
-    socket.join(`track-${reportId}`);
-    console.log(`Socket ${socket.id} joined tracking room: ${reportId}`);
+  // Join tracking room: authorized participants get full room; others get restricted public status room
+  socket.on('join-track', async (reportId) => {
+    if (!reportId || typeof reportId !== 'string') return;
+
+    if (!socket.user || isSocketTokenExpired(socket)) {
+      socket.join(`track-public-${reportId}`);
+      return;
+    }
+
+    try {
+      const report = await prisma.animalReport.findUnique({
+        where: { id: reportId },
+        select: { id: true, reporterId: true, assignedRescuerId: true, assignedPartnerId: true },
+      });
+      if (!report) return;
+
+      if (isAuthorizedReportParticipant(socket.user, report)) {
+        socket.join(`track-${reportId}`);
+      } else {
+        socket.join(`track-public-${reportId}`);
+      }
+    } catch {
+      socket.join(`track-public-${reportId}`);
+    }
   });
 
-  socket.on('update-location', (data) => {
-    // Expected data: { reportId, lat, lng, arrivalTime }
-    io.to(`track-${data.reportId}`).emit('location-updated', {
-      lat: data.lat,
-      lng: data.lng,
-      arrivalTime: data.arrivalTime
-    });
+  // Live location updates: ONLY the currently assigned rescuer (verified server-side) may emit
+  socket.on('update-location', async (data = {}) => {
+    if (!socket.user || isSocketTokenExpired(socket)) {
+      return socket.emit('auth-error', { error: 'Authentication required' });
+    }
+    const { reportId, lat, lng, arrivalTime, stage } = data;
+    if (!reportId || typeof reportId !== 'string' || !isValidLatLng(lat, lng)) return;
+
+    const now = Date.now();
+    if (now - (socketLastUpdate.get(socket.id) || 0) < SOCKET_UPDATE_MIN_INTERVAL_MS) return;
+    socketLastUpdate.set(socket.id, now);
+
+    try {
+      const report = await prisma.animalReport.findUnique({
+        where: { id: reportId },
+        select: { id: true, assignedRescuerId: true, status: true, rescuePhase: true },
+      });
+      if (!report || (report.assignedRescuerId !== socket.user.id && socket.user.role !== 'ADMIN')) {
+        return socket.emit('auth-error', { error: 'Forbidden: Not assigned to this report' });
+      }
+
+      // Full live coords ONLY to authorized room
+      io.to(`track-${reportId}`).emit('location-updated', {
+        lat: parseFloat(lat),
+        lng: parseFloat(lng),
+        arrivalTime,
+        stage,
+      });
+
+      // Public room gets restricted status/phase ONLY (no precise coordinates)
+      io.to(`track-public-${reportId}`).emit('location-updated', {
+        status: report.status,
+        stage: stage || report.rescuePhase,
+      });
+    } catch (err) {
+      console.error('[Socket] update-location error:', err.message);
+    }
   });
 
   socket.on('disconnect', () => {
     rescuerSockets.delete(socket.id);
-    console.log('Client disconnected:', socket.id);
+    socketLastUpdate.delete(socket.id);
   });
 });
 
@@ -146,8 +258,8 @@ const corsOptions = {
 
 app.use(cors(corsOptions));
 app.use(helmet());
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+app.use(express.json({ limit: '15mb' }));
+app.use(express.urlencoded({ extended: true, limit: '15mb' }));
 
 // Favicon dummy handler to prevent console clutter/CSP errors
 app.get('/favicon.webp', (req, res) => res.status(204).end());
@@ -306,6 +418,16 @@ const cleanupExpiredReports = async () => {
 cleanupExpiredReports();
 setInterval(cleanupExpiredReports, 60 * 60 * 1000);
 
+const { closeRedis } = require('./db/redis');
+
 server.listen(PORT, () => {
   console.log(`Backend server with Socket.io running on port ${PORT}`);
 });
+
+const shutdown = async () => {
+  await closeRedis();
+  server.close(() => process.exit(0));
+};
+
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);

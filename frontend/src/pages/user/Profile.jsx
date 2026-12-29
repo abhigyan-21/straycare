@@ -9,6 +9,7 @@ import {
     Folder,
     PawPrint,
     LifeBuoy,
+    Bell,
     LogOut,
     Edit2,
     Trash2,
@@ -19,6 +20,7 @@ import {
 import '../../styles/user/Profile.css';
 import '../../styles/user/Post.css'; // For create-post-btn styles
 import CreatePostModal from '../../components/user/CreatePostModal';
+import NotificationPreferences from '../../components/user/NotificationPreferences';
 import { useAuthStore } from '../../store/authStore';
 import MiniLoader from '../../components/user/MiniLoader';
 import apiClient, { requestRescuerUpgradeOtp, verifyRescuerUpgradeOtp } from '../../services/api';
@@ -770,7 +772,13 @@ const Profile = () => {
                                         Completed Rescues
                                     </button>
                                 </div>
-                                {authUser?.role === 'RESCUER' && (
+                                <button
+                                className={`nav-btn ${activeTab === 'notifications' ? 'active' : ''}`}
+                                onClick={() => setActiveTab('notifications')}
+                            >
+                                <Bell className="icon" size={18} /> Notifications
+                            </button>
+                            {authUser?.role === 'RESCUER' && (
                                     <div style={{ position: 'relative', display: 'inline-block' }}>
                                         <button 
                                             onClick={() => setShowRescuerMenu(!showRescuerMenu)}
@@ -859,6 +867,9 @@ const Profile = () => {
                     </div>
                 );
             }
+            case 'notifications':
+                return <NotificationPreferences />;
+
             case 'upgrade':
                 return (
                     <div className="profile-section fade-in">
@@ -974,6 +985,12 @@ const Profile = () => {
                                 onClick={() => setActiveTab('adoptions')}
                             >
                                 <PawPrint className="icon" size={18} /> Adoptions
+                            </button>
+                            <button
+                                className={`nav-btn ${activeTab === 'notifications' ? 'active' : ''}`}
+                                onClick={() => setActiveTab('notifications')}
+                            >
+                                <Bell className="icon" size={18} /> Notifications
                             </button>
                             {authUser?.role === 'RESCUER' && (
                                 <button

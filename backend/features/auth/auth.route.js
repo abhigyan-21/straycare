@@ -24,27 +24,20 @@ const registrationLimiter = rateLimit({
   message: { error: 'Too many registration requests from this IP, please try again later.' }
 });
 
-const otpLimiter = rateLimit({
-  windowMs: 5 * 60 * 1000, // 5 minutes
-  max: 5, // Max 5 requests per 5 minutes per IP
-  handler: (req, res, next, options) => {
-    console.warn(`[RateLimit Warning] OTP rate limit exceeded for IP ${req.ip} on route: ${req.originalUrl}`);
-    res.status(options.statusCode).json(options.message);
-  },
-  message: { error: 'Too many OTP requests from this IP, please try again in 5 minutes.' }
-});
+const { otpIpLimiter } = require('../../utils/rateLimiters');
 
-router.post('/request-email-otp', otpLimiter, verifyToken, authController.requestEmailOtp);
+router.post('/request-email-otp', otpIpLimiter, verifyToken, authController.requestEmailOtp);
 
-router.post('/verify-email', otpLimiter, verifyToken, authController.verifyEmail);
+router.post('/verify-email', otpIpLimiter, verifyToken, authController.verifyEmail);
 
 
 router.post('/register', registrationLimiter, authController.register);
-router.post('/send-registration-otp', registrationLimiter, authController.sendRegistrationOtp);
-router.post('/verify-registration-otp', registrationLimiter, authController.verifyRegistrationOtp);
+router.post('/send-registration-otp', otpIpLimiter, authController.sendRegistrationOtp);
+router.post('/verify-registration-otp', otpIpLimiter, authController.verifyRegistrationOtp);
 router.post('/register-partner', registrationLimiter, authController.registerPartner);
 router.post('/login', loginLimiter, authController.login);
 router.post('/refresh', authController.refresh);
+router.post('/logout', authController.logout);
 
 // Health check for frontend detection
 router.get('/health', (req, res) => res.json({ status: 'ok' }));
@@ -56,7 +49,7 @@ router.get('/me', verifyToken, (req, res) => {
 
 router.patch('/profile', verifyToken, authController.updateProfile);
 router.post('/change-password', verifyToken, authController.changePassword);
-router.post('/forgot-password', otpLimiter, authController.forgotPassword);
-router.post('/reset-password', otpLimiter, authController.resetPassword);
+router.post('/forgot-password', otpIpLimiter, authController.forgotPassword);
+router.post('/reset-password', otpIpLimiter, authController.resetPassword);
 
 module.exports = router;

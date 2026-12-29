@@ -41,7 +41,76 @@
     flex-direction: column;
     background-color: #f7f7f7;
     max-height: 500px;
+    border-radius: 16px;
+    overflow: hidden;
     /* Constrain the chat window height */
+}
+
+.chat-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.6rem 1rem;
+    background-color: #efefef;
+    border-bottom: 1px solid #e0e0e0;
+    gap: 8px;
+}
+
+.chat-toolbar-label {
+    font-size: 0.85rem;
+    font-weight: 700;
+    color: #354031;
+}
+
+.chat-clear-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border: 1px solid #cfcfcf;
+    background: #ffffff;
+    color: #333;
+    border-radius: 8px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.chat-clear-btn:hover {
+    background-color: #edf6e6;
+    border-color: #b7d7a8;
+}
+
+.chat-clear-confirm {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: #354031;
+}
+
+.chat-clear-confirm-btn {
+    padding: 3px 9px;
+    border: none;
+    border-radius: 6px;
+    background: #dc2626;
+    color: #ffffff;
+    font-size: 0.75rem;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.chat-clear-cancel-btn {
+    padding: 3px 9px;
+    border: 1px solid #cfcfcf;
+    border-radius: 6px;
+    background: #ffffff;
+    color: #333;
+    font-size: 0.75rem;
+    font-weight: 600;
+    cursor: pointer;
 }
 
 .chat-history {
@@ -184,6 +253,59 @@
 .message-bubble p+ul,
 .message-bubble p+ol {
     margin-top: 6px;
+}
+
+/* Error & Retry controls inside failed bot bubbles */
+.message-bubble.is-error {
+    background-color: #fde8e8;
+}
+
+.chat-message.bot .message-bubble.is-error::before {
+    border-color: transparent transparent #fde8e8 transparent;
+}
+
+.chat-retry-row {
+    display: flex;
+    justify-content: flex-start;
+    margin-top: 8px;
+}
+
+.chat-retry-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    font-size: 0.78rem;
+    font-weight: 700;
+    color: #253322;
+    background-color: #ffffff;
+    border: 2px solid #000000;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: background-color 0.15s ease, transform 0.15s ease;
+}
+
+.chat-retry-btn:hover:not(:disabled) {
+    background-color: #edf6e6;
+    transform: translateY(-1px);
+}
+
+.chat-retry-btn:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+.chat-retry-spin {
+    animation: chat-spin 0.8s linear infinite;
+}
+
+@keyframes chat-spin {
+    from {
+        transform: rotate(0deg);
+    }
+    to {
+        transform: rotate(360deg);
+    }
 }
 
 /* Input Area */

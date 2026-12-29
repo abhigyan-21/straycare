@@ -1,8 +1,24 @@
+const crypto = require('crypto');
 const prisma = require('../../db/prisma');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const { generateOTP } = require('../../utils/otp');
 const { sendEmail } = require('../../services/email.service');
+const otpService = require('../../services/otp.service');
+const { OTP_PURPOSES, OtpServiceError } = otpService;
+const { sanitizeUser } = require('../../utils/serializers');
+
+const hashRefreshToken = (token) =>
+  crypto.createHash('sha256').update(String(token)).digest('hex');
+
+const handleOtpError = (err, res) => {
+  if (err instanceof OtpServiceError) {
+    if (err.meta && err.meta.retryAfterSeconds) {
+      res.set('Retry-After', String(err.meta.retryAfterSeconds));
+    }
+    return res.status(err.statusCode).json({ error: err.message });
+  }
+  throw err;
+};
 
 
 /**
@@ -58,24 +74,34 @@ const register = async (req, res) => {
 
     const hashedPassword = await bcrypt.hash(password, 10);
 
-    const emailOtpData = generateOTP();
-
     const user = await prisma.user.create({
       data: {
         name,
         email,
         phone,
         password: hashedPassword,
-        emailOtp: emailOtpData.otp,
-        emailOtpExpiry: emailOtpData.expiry,
         isPhoneVerified: true
       }
     });
 
-    console.log(`[OTP Info] Generated registration OTP for ${user.email}: ${emailOtpData.otp} (expires: ${emailOtpData.expiry})`);
-    console.log(`[OTP Info] Attempting to send registration email to ${user.email}...`);
+    const normalizedEmail = otpService.normalizeIdentifier(user.email);
+    const binding = `email-verify:${normalizedEmail}`;
 
-    // Send verification email in the background
+    let otpData;
+    try {
+      otpData = await otpService.issueOtp({
+        purpose: OTP_PURPOSES.EMAIL_VERIFICATION,
+        identifier: user.id,
+        binding,
+      });
+    } catch (otpErr) {
+      if (otpErr instanceof OtpServiceError) {
+        return handleOtpError(otpErr, res);
+      }
+      throw otpErr;
+    }
+
+    // Send verification email in the background; roll back OTP only on definitive failure
     sendEmail({
       to: user.email,
       subject: 'Verify your Furzo Account',
@@ -114,7 +140,7 @@ const register = async (req, res) => {
             font-weight:bold;
             letter-spacing:8px;
             color:#346c02;">
-            ${emailOtpData.otp}
+            ${otpData.otp}
           </div>
         </div>
 
@@ -146,17 +172,24 @@ const register = async (req, res) => {
    </div>
   `
     })
-      .then(result => {
+      .then(async (result) => {
         if (result.success) {
-          console.log(`✅ [OTP Success] Registration email successfully sent to ${user.email}`);
+          console.log('✅ [OTP Success] Registration verification email sent.');
         } else {
-          console.error(`❌ [OTP Error] Failed to send registration email to ${user.email}:`, result.error);
+          console.error(`❌ [OTP Error] Failed to send registration email: ${result.error}`);
+          if (otpService.isDefinitiveEmailFailure(result)) {
+            await otpService.rollbackOtp({
+              purpose: OTP_PURPOSES.EMAIL_VERIFICATION,
+              identifier: user.id,
+              nonce: otpData.nonce,
+            });
+          }
         }
       })
-      .catch(err => console.error(`❌ [OTP Error] Exception sending registration email to ${user.email}:`, err));
+      .catch(err => console.error(`❌ [OTP Error] Exception sending registration email: ${err.message}`));
 
-    // Exclude password and OTP details from response
-    const { password: _, emailOtp: _1, emailOtpExpiry: _2, ...userWithoutPassword } = user;
+    // Exclude password and legacy OTP columns from response
+    const { password: _, emailOtp: _1, emailOtpExpiry: _2, phoneOtp: _3, phoneOtpExpiry: _4, ...userWithoutPassword } = user;
 
     res.status(201).json(userWithoutPassword);
   } catch (error) {
@@ -182,48 +215,70 @@ const sendRegistrationOtp = async (req, res) => {
       return res.status(400).json({ error: 'Invalid email format' });
     }
 
+    const normalizedEmail = otpService.normalizeIdentifier(email);
+
     // Check if email is already in use
-    const existingUser = await prisma.user.findUnique({ where: { email } });
+    const existingUser = await prisma.user.findUnique({ where: { email: normalizedEmail } });
     if (existingUser) {
       return res.status(400).json({ error: 'Email is already in use' });
     }
 
-    const { otp, expiry } = generateOTP();
-    console.log(`[Registration OTP] Generated OTP for ${email}: ${otp} (expires: ${expiry})`);
+    let otpData;
+    try {
+      otpData = await otpService.issueOtp({
+        purpose: OTP_PURPOSES.PARTNER_REGISTRATION,
+        identifier: normalizedEmail,
+        binding: 'partner-register',
+      });
+    } catch (otpErr) {
+      return handleOtpError(otpErr, res);
+    }
 
-    // Send verification email in the background
-    sendEmail({
-      to: email,
-      subject: 'Verify your email for StrayCare Partner Registration',
-      html: `
+    // Send verification email; roll back OTP only on definitive delivery failure
+    let emailResult;
+    try {
+      emailResult = await sendEmail({
+        to: normalizedEmail,
+        subject: 'Verify your email for StrayCare Partner Registration',
+        html: `
         <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #f0f0f0; border-radius: 8px;">
           <h2 style="color: #346c02; text-align: center;">Partner Registration Email Verification</h2>
           <p>Thank you for starting your partner registration with StrayCare.</p>
           <p>Please use the following 6-digit OTP code to verify your email address:</p>
           <div style="text-align: center; margin: 30px 0;">
-            <span style="font-size: 2.5rem; font-weight: bold; letter-spacing: 5px; color: #346c02;">${otp}</span>
+            <span style="font-size: 2.5rem; font-weight: bold; letter-spacing: 5px; color: #346c02;">${otpData.otp}</span>
           </div>
           <p style="font-size: 0.9rem; color: #666; text-align: center;">This code is valid for 5 minutes.</p>
         </div>
       `
-    })
-      .then(result => {
-        if (result.success) {
-          console.log(`✅ [OTP Success] Registration OTP email successfully sent to ${email}`);
-        } else {
-          console.error(`❌ [OTP Error] Failed to send registration OTP email to ${email}:`, result.error);
-        }
-      })
-      .catch(err => console.error(`❌ [OTP Error] Exception sending registration OTP email to ${email}:`, err));
+      });
+    } catch (sendErr) {
+      emailResult = { success: false, error: sendErr.message || String(sendErr) };
+    }
 
-    // Create a signed token containing the email and otp
-    const verificationToken = jwt.sign(
-      { email, otp },
-      process.env.JWT_SECRET,
-      { expiresIn: '5m' }
-    );
+    if (!emailResult || !emailResult.success) {
+      console.error(`❌ [OTP Error] Failed to send partner registration OTP email: ${emailResult?.error}`);
+      if (otpService.isDefinitiveEmailFailure(emailResult)) {
+        await otpService.rollbackOtp({
+          purpose: OTP_PURPOSES.PARTNER_REGISTRATION,
+          identifier: normalizedEmail,
+          nonce: otpData.nonce,
+        });
+        return res.status(502).json({ error: 'Failed to send verification email. Please try again.' });
+      }
+      // Ambiguous timeout: do NOT roll back OTP or cooldown
+    } else {
+      console.log('✅ [OTP Success] Partner registration OTP email sent.');
+    }
 
-    res.status(200).json({ verificationToken });
+    // Return an opaque, OTP-free session token for frontend backward compatibility
+    const verificationToken = crypto.randomBytes(16).toString('hex');
+
+    res.status(200).json({
+      verificationToken,
+      message: 'Verification OTP sent to your email.',
+      cooldownSeconds: otpData.cooldownSeconds,
+    });
   } catch (error) {
     console.error('Error sending registration OTP:', error);
     res.status(500).json({ error: 'Internal Server Error' });
@@ -237,30 +292,33 @@ const sendRegistrationOtp = async (req, res) => {
  */
 const verifyRegistrationOtp = async (req, res) => {
   try {
-    const { email, otp, verificationToken } = req.body;
-    if (!email || !otp || !verificationToken) {
-      return res.status(400).json({ error: 'Email, OTP, and verification token are required' });
+    const { email, otp } = req.body;
+    if (!email || !otp) {
+      return res.status(400).json({ error: 'Email and OTP are required' });
     }
 
-    let decoded;
+    const normalizedEmail = otpService.normalizeIdentifier(email);
+
     try {
-      decoded = jwt.verify(verificationToken, process.env.JWT_SECRET);
-    } catch (_err) {
-      return res.status(400).json({ error: 'Verification session expired or invalid. Please request a new OTP.' });
+      await otpService.verifyOtp({
+        purpose: OTP_PURPOSES.PARTNER_REGISTRATION,
+        identifier: normalizedEmail,
+        otp,
+        binding: 'partner-register',
+      });
+    } catch (otpErr) {
+      return handleOtpError(otpErr, res);
     }
 
-    if (decoded.email !== email || decoded.otp !== otp) {
-      return res.status(400).json({ error: 'Invalid OTP code' });
+    // Generate a single-use, Redis-backed registerToken containing no OTP
+    let tokenData;
+    try {
+      tokenData = await otpService.issuePartnerRegistrationToken(normalizedEmail);
+    } catch (tokErr) {
+      return handleOtpError(tokErr, res);
     }
 
-    // Generate a register token that registration endpoint can verify
-    const registerToken = jwt.sign(
-      { email, verified: true },
-      process.env.JWT_SECRET,
-      { expiresIn: '10m' }
-    );
-
-    res.status(200).json({ success: true, registerToken });
+    res.status(200).json({ success: true, registerToken: tokenData.registerToken });
   } catch (error) {
     console.error('Error verifying registration OTP:', error);
     res.status(500).json({ error: 'Internal Server Error' });
@@ -284,17 +342,6 @@ const registerPartner = async (req, res) => {
       return res.status(400).json({ error: 'Email verification is required before registration.' });
     }
 
-    let decodedRegister;
-    try {
-      decodedRegister = jwt.verify(registerToken, process.env.JWT_SECRET);
-    } catch (_err) {
-      return res.status(400).json({ error: 'Email verification expired. Please verify your email again.' });
-    }
-
-    if (decodedRegister.email !== email || !decodedRegister.verified) {
-      return res.status(400).json({ error: 'Email verification does not match registration email.' });
-    }
-
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     if (!emailRegex.test(email)) {
       return res.status(400).json({ error: 'Invalid email format' });
@@ -310,7 +357,9 @@ const registerPartner = async (req, res) => {
       return res.status(400).json({ error: 'Password must be at least 8 characters long, contain an uppercase letter, a lowercase letter, a digit, and a special character' });
     }
 
-    const existingUserByEmail = await prisma.user.findUnique({ where: { email } });
+    const normalizedEmail = otpService.normalizeIdentifier(email);
+
+    const existingUserByEmail = await prisma.user.findUnique({ where: { email: normalizedEmail } });
     if (existingUserByEmail) {
       return res.status(400).json({ error: 'Email is already in use' });
     }
@@ -318,6 +367,13 @@ const registerPartner = async (req, res) => {
     const existingUserByPhone = await prisma.user.findUnique({ where: { phone } });
     if (existingUserByPhone) {
       return res.status(400).json({ error: 'Phone number is already in use' });
+    }
+
+    // Validate binding and atomically consume the single-use registration token before DB writes
+    try {
+      await otpService.consumePartnerRegistrationToken(normalizedEmail, registerToken);
+    } catch (tokErr) {
+      return handleOtpError(tokErr, res);
     }
 
     const hashedPassword = await bcrypt.hash(password, 10);
@@ -434,11 +490,10 @@ const login = async (req, res) => {
 
     await prisma.user.update({
       where: { id: user.id },
-      data: { refreshToken }
+      data: { refreshToken: hashRefreshToken(refreshToken) }
     });
 
-    const { password: _, refreshToken: __, ...userWithoutPassword } = user;
-    res.json({ token, refreshToken, user: userWithoutPassword });
+    res.json({ token, refreshToken, user: sanitizeUser(user) });
   } catch (error) {
     console.error('Error during login:', error);
     res.status(500).json({ error: 'Internal Server Error' });
@@ -458,14 +513,31 @@ const refresh = async (req, res) => {
     }
 
     const decoded = jwt.verify(refreshToken, process.env.JWT_REFRESH_SECRET);
+    const incomingHash = hashRefreshToken(refreshToken);
 
     const user = await prisma.user.findUnique({ where: { id: decoded.id } });
-    if (!user || user.refreshToken !== refreshToken) {
+    if (!user || (user.refreshToken !== incomingHash && user.refreshToken !== refreshToken)) {
       return res.status(403).json({ error: 'Invalid refresh token' });
     }
 
     if (user.status !== 'Active') {
       return res.status(403).json({ error: 'Forbidden: Account is not active' });
+    }
+
+    // Rotate refresh token atomically (compare-and-swap on previous stored value prevents replay)
+    const newRefreshToken = jwt.sign(
+      { id: user.id, jti: crypto.randomBytes(16).toString('hex') },
+      process.env.JWT_REFRESH_SECRET,
+      { expiresIn: '7d' }
+    );
+    const newHash = hashRefreshToken(newRefreshToken);
+
+    const rotated = await prisma.user.updateMany({
+      where: { id: user.id, refreshToken: user.refreshToken },
+      data: { refreshToken: newHash },
+    });
+    if (rotated.count === 0) {
+      return res.status(403).json({ error: 'Forbidden: Refresh token already rotated' });
     }
 
     const token = jwt.sign(
@@ -474,10 +546,40 @@ const refresh = async (req, res) => {
       { expiresIn: '15m' }
     );
 
-    res.json({ token });
+    res.json({ token, refreshToken: newRefreshToken });
   } catch (error) {
-    console.error('Error during token refresh:', error);
+    console.error('Error during token refresh:', error.message);
     res.status(403).json({ error: 'Forbidden: Invalid or expired refresh token' });
+  }
+};
+
+/**
+ * @desc Log out and revoke stored refresh token server-side
+ * @route POST /api/auth/logout
+ * @access Public (uses refreshToken if provided)
+ */
+const logout = async (req, res) => {
+  try {
+    const { refreshToken } = req.body || {};
+    if (refreshToken) {
+      try {
+        const decoded = jwt.verify(refreshToken, process.env.JWT_REFRESH_SECRET);
+        const tokenHash = hashRefreshToken(refreshToken);
+        await prisma.user.updateMany({
+          where: {
+            id: decoded.id,
+            OR: [{ refreshToken: tokenHash }, { refreshToken }],
+          },
+          data: { refreshToken: null },
+        });
+      } catch {
+        // Token invalid/expired — still respond 200 so client clears local session cleanly
+      }
+    }
+    res.status(200).json({ status: 'success', message: 'Logged out successfully.' });
+  } catch (error) {
+    console.error('Error during logout:', error.message);
+    res.status(500).json({ error: 'Internal Server Error' });
   }
 };
 
@@ -500,21 +602,33 @@ const verifyEmail = async (req, res) => {
       return res.status(400).json({ error: 'Email is already verified' });
     }
 
-    if (user.emailOtp !== otp || new Date() > user.emailOtpExpiry) {
-      console.warn(`⚠️ [OTP Warning] Verification failed for user ${user.email}. Provided OTP: ${otp}, expected: ${user.emailOtp}, expiry: ${user.emailOtpExpiry}`);
-      return res.status(400).json({ error: 'Invalid or expired OTP code' });
+    const normalizedEmail = otpService.normalizeIdentifier(user.email);
+    try {
+      await otpService.verifyOtp({
+        purpose: OTP_PURPOSES.EMAIL_VERIFICATION,
+        identifier: user.id,
+        otp,
+        binding: `email-verify:${normalizedEmail}`,
+      });
+    } catch (otpErr) {
+      return handleOtpError(otpErr, res);
     }
 
-    await prisma.user.update({
-      where: { id: userId },
-      data: {
-        isEmailVerified: true,
-        emailOtp: null,
-        emailOtpExpiry: null
-      }
-    });
+    try {
+      await prisma.user.update({
+        where: { id: userId },
+        data: {
+          isEmailVerified: true,
+        }
+      });
+    } catch (dbErr) {
+      console.error('Database error completing email verification after OTP consumption:', dbErr);
+      return res.status(500).json({
+        error: 'Verification code was accepted, but we could not update your account right now. Please request a new code and try again.'
+      });
+    }
 
-    console.log(`✅ [OTP Success] Email verified successfully for user ${user.email}`);
+    console.log('✅ [OTP Success] Email verified successfully.');
 
     res.status(200).json({ status: 'success', message: 'Email address verified successfully!' });
   } catch (error) {
@@ -537,22 +651,24 @@ const requestEmailOtp = async (req, res) => {
       return res.status(400).json({ error: 'Email is already verified' });
     }
 
-    const { otp, expiry } = generateOTP();
-    console.log(`[OTP Info] Generated new verification OTP for user ID ${userId} (${user.email}): ${otp} (expires: ${expiry})`);
+    const normalizedEmail = otpService.normalizeIdentifier(user.email);
+    let otpData;
+    try {
+      otpData = await otpService.issueOtp({
+        purpose: OTP_PURPOSES.EMAIL_VERIFICATION,
+        identifier: user.id,
+        binding: `email-verify:${normalizedEmail}`,
+      });
+    } catch (otpErr) {
+      return handleOtpError(otpErr, res);
+    }
 
-    await prisma.user.update({
-      where: { id: userId },
-      data: {
-        emailOtp: otp,
-        emailOtpExpiry: expiry
-      }
-    });
-
-    console.log(`[OTP Info] Attempting to send new OTP verification email to ${user.email}...`);
-    sendEmail({
-      to: user.email,
-      subject: 'Email Verification OTP',
-      html: `
+    let emailResult;
+    try {
+      emailResult = await sendEmail({
+        to: user.email,
+        subject: 'Email Verification OTP',
+        html: `
   <div style="margin:0; padding:20px; background-color:#f4f7f2; font-family:Arial, sans-serif;">
     <div style="max-width:600px; margin:0 auto; background:#ffffff; border-radius:12px; overflow:hidden; border:1px solid #d8eecf;">
 
@@ -587,7 +703,7 @@ const requestEmailOtp = async (req, res) => {
             font-weight:bold;
             letter-spacing:8px;
             color:#346c02;">
-            ${otp}
+            ${otpData.otp}
           </div>
         </div>
 
@@ -618,15 +734,24 @@ const requestEmailOtp = async (req, res) => {
       </div>
    </div>
   `
-    })
-      .then(result => {
-        if (result.success) {
-          console.log(`✅ [OTP Success] Verification email successfully sent to ${user.email}`);
-        } else {
-          console.error(`❌ [OTP Error] Failed to send verification email to ${user.email}:`, result.error);
-        }
-      })
-      .catch(err => console.error(`❌ [OTP Error] Exception sending verification email to ${user.email}:`, err));
+      });
+    } catch (sendErr) {
+      emailResult = { success: false, error: sendErr.message || String(sendErr) };
+    }
+
+    if (!emailResult || !emailResult.success) {
+      console.error(`❌ [OTP Error] Failed to send verification email: ${emailResult?.error}`);
+      if (otpService.isDefinitiveEmailFailure(emailResult)) {
+        await otpService.rollbackOtp({
+          purpose: OTP_PURPOSES.EMAIL_VERIFICATION,
+          identifier: user.id,
+          nonce: otpData.nonce,
+        });
+        return res.status(502).json({ error: 'Failed to send verification email. Please try again.' });
+      }
+    } else {
+      console.log('✅ [OTP Success] Verification email sent.');
+    }
 
     res.status(200).json({ status: 'success', message: 'New email verification OTP code sent successfully!' });
   } catch (error) {
@@ -671,8 +796,15 @@ const updateProfile = async (req, res) => {
     // Update clinic/center coordinates if user is VET or NGO
     const currentUser = await prisma.user.findUnique({
       where: { id: userId },
-      select: { role: true, partnerId: true }
+      select: { role: true, partnerId: true, email: true }
     });
+
+    // Prevent silently replacing a verified email without re-verification
+    if (email && otpService.normalizeIdentifier(email) !== otpService.normalizeIdentifier(currentUser?.email || '')) {
+      return res.status(400).json({
+        error: 'Changing your email address requires verifying the new address first.',
+      });
+    }
 
     if (currentUser && (currentUser.role === 'VET' || currentUser.role === 'NGO') && currentUser.partnerId) {
       if (address !== undefined || clinicLat !== undefined || clinicLng !== undefined || upiId !== undefined || upiQrCode !== undefined || razorpayId !== undefined || city !== undefined || state !== undefined) {
@@ -696,7 +828,6 @@ const updateProfile = async (req, res) => {
       where: { id: userId },
       data: {
         ...(name && { name }),
-        ...(email && { email }),
         ...(phone && { phone }),
         ...(avatarUrl !== undefined && { avatarUrl }),
       },
@@ -705,8 +836,7 @@ const updateProfile = async (req, res) => {
       }
     });
 
-    const { password: _, refreshToken: __, ...userWithoutPassword } = updatedUser;
-    res.json({ user: userWithoutPassword });
+    res.json({ user: sanitizeUser(updatedUser) });
   } catch (error) {
     console.error('Error updating profile:', error);
     res.status(500).json({ error: 'Internal Server Error' });
@@ -746,7 +876,7 @@ const changePassword = async (req, res) => {
 
     await prisma.user.update({
       where: { id: userId },
-      data: { password: hashedPassword }
+      data: { password: hashedPassword, refreshToken: null }
     });
 
     res.status(200).json({ message: 'Password changed successfully' });
@@ -774,33 +904,38 @@ const forgotPassword = async (req, res) => {
       return res.status(400).json({ error: 'Invalid email format' });
     }
 
-    const user = await prisma.user.findUnique({ where: { email } });
+    const normalizedEmail = otpService.normalizeIdentifier(email);
+    const genericMessage = 'If an account exists with that email, a password reset OTP has been sent.';
+
+    const user = await prisma.user.findUnique({ where: { email: normalizedEmail } });
     if (!user) {
-      return res.status(404).json({ error: 'No user registered with this email address' });
+      // Prevent account enumeration: return the exact same response shape and status
+      return res.status(200).json({ status: 'success', message: genericMessage });
     }
 
-    const { otp, expiry } = generateOTP();
-    console.log(`[Forgot Password OTP Info] Generated reset OTP for user ${email}: ${otp} (expires: ${expiry})`);
+    let otpData;
+    try {
+      otpData = await otpService.issueOtp({
+        purpose: OTP_PURPOSES.PASSWORD_RESET,
+        identifier: normalizedEmail,
+        binding: 'password-reset',
+      });
+    } catch (otpErr) {
+      return handleOtpError(otpErr, res);
+    }
 
-    await prisma.user.update({
-      where: { email },
-      data: {
-        emailOtp: otp,
-        emailOtpExpiry: expiry
-      }
-    });
-
-    console.log(`[Forgot Password OTP Info] Attempting to send reset email to ${email}...`);
-    sendEmail({
-      to: email,
-      subject: 'Reset your Furzo Password',
-      html: `
+    let emailResult;
+    try {
+      emailResult = await sendEmail({
+        to: normalizedEmail,
+        subject: 'Reset your Furzo Password',
+        html: `
         <div style="font-family: Arial, sans-serif; max-width: auto; margin: 0 auto; padding: 20px; border: 5px solid #bdf9aeff; border-radius: 8px;">
           <h1 style="text-align: center;">Welcome to Furzo!</h1>
           <h2 style="color: #346c02; text-align: center;">Reset Code</h2>
           <p>Please use the following OTP code to reset your password:</p>
           <div style="text-align: center; margin: 20px 0;">
-            <span style="font-size: 2rem; font-weight: bold; letter-spacing: 5px; color: #346c02;">${otp}</span>
+            <span style="font-size: 2rem; font-weight: bold; letter-spacing: 5px; color: #346c02;">${otpData.otp}</span>
           </div>
           <p style="font-size: 0.9rem; color: #666;">Thank you for using Furzo!</p>
           <p style="font-size: 0.9rem; color: #666;">This code is valid for 5 minutes.</p>
@@ -808,17 +943,26 @@ const forgotPassword = async (req, res) => {
           <p style="font-size: 0.9rem; color: #666;">If you didn't request this code, please ignore this email.</p>
         </div>
       `
-    })
-      .then(result => {
-        if (result.success) {
-          console.log(`✅ [Forgot Password Success] Reset email successfully sent to ${email}`);
-        } else {
-          console.error(`❌ [Forgot Password Error] Failed to send reset email to ${email}:`, result.error);
-        }
-      })
-      .catch(err => console.error(`❌ [Forgot Password Error] Exception sending reset email to ${email}:`, err));
+      });
+    } catch (sendErr) {
+      emailResult = { success: false, error: sendErr.message || String(sendErr) };
+    }
 
-    res.status(200).json({ status: 'success', message: 'Password reset OTP sent successfully' });
+    if (!emailResult || !emailResult.success) {
+      console.error(`❌ [Forgot Password Error] Failed to send reset email: ${emailResult?.error}`);
+      if (otpService.isDefinitiveEmailFailure(emailResult)) {
+        await otpService.rollbackOtp({
+          purpose: OTP_PURPOSES.PASSWORD_RESET,
+          identifier: normalizedEmail,
+          nonce: otpData.nonce,
+        });
+        return res.status(502).json({ error: 'Failed to send password reset email. Please try again.' });
+      }
+    } else {
+      console.log('✅ [Forgot Password Success] Reset email sent.');
+    }
+
+    res.status(200).json({ status: 'success', message: genericMessage });
   } catch (error) {
     console.error('Error requesting password reset:', error);
     res.status(500).json({ error: 'Internal Server Error' });
@@ -838,34 +982,48 @@ const resetPassword = async (req, res) => {
       return res.status(400).json({ error: 'Email, OTP, and new password are required' });
     }
 
-    const user = await prisma.user.findUnique({ where: { email } });
-    if (!user) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-
-    if (user.emailOtp !== otp || new Date() > user.emailOtpExpiry) {
-      console.warn(`⚠️ [Forgot Password OTP Warning] Verification failed for user ${email}. Provided OTP: ${otp}, expected: ${user.emailOtp}, expiry: ${user.emailOtpExpiry}`);
-      return res.status(400).json({ error: 'Invalid or expired OTP code' });
-    }
-
     const passwordStrengthRegex = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[\W_]).{8,}$/;
     if (!passwordStrengthRegex.test(newPassword)) {
       return res.status(400).json({ error: 'Password must be at least 8 characters long, contain an uppercase letter, a lowercase letter, a digit, and a special character' });
     }
 
+    const normalizedEmail = otpService.normalizeIdentifier(email);
+
+    try {
+      await otpService.verifyOtp({
+        purpose: OTP_PURPOSES.PASSWORD_RESET,
+        identifier: normalizedEmail,
+        otp,
+        binding: 'password-reset',
+      });
+    } catch (otpErr) {
+      return handleOtpError(otpErr, res);
+    }
+
+    const user = await prisma.user.findUnique({ where: { email: normalizedEmail } });
+    if (!user) {
+      return res.status(400).json({ error: 'Invalid or expired OTP code' });
+    }
+
     const hashedPassword = await bcrypt.hash(newPassword, 10);
 
-    await prisma.user.update({
-      where: { email },
-      data: {
-        password: hashedPassword,
-        emailOtp: null,
-        emailOtpExpiry: null,
-        isEmailVerified: true
-      }
-    });
+    try {
+      await prisma.user.update({
+        where: { email: normalizedEmail },
+        data: {
+          password: hashedPassword,
+          isEmailVerified: true,
+          refreshToken: null,
+        }
+      });
+    } catch (dbErr) {
+      console.error('Database error resetting password after OTP consumption:', dbErr);
+      return res.status(500).json({
+        error: 'Reset code was accepted, but we could not update your password right now. Please request a new code and try again.'
+      });
+    }
 
-    console.log(`✅ [Forgot Password Success] Password successfully reset for user ${email}`);
+    console.log('✅ [Forgot Password Success] Password reset successfully.');
 
     res.status(200).json({ status: 'success', message: 'Password has been reset successfully' });
   } catch (error) {
@@ -881,6 +1039,7 @@ module.exports = {
   verifyRegistrationOtp,
   login,
   refresh,
+  logout,
   verifyEmail,
   requestEmailOtp,
   updateProfile,
