@@ -23,15 +23,18 @@ Context: Users are Indian citizens, may be reporting stray animals on the street
       throw new Error('OPENROUTER_API_KEY is not configured');
     }
 
+    const model = (process.env.OPENROUTER_MODEL || 'openrouter/free').trim() || 'openrouter/free';
+
     const response = await axios.post(
       'https://openrouter.ai/api/v1/chat/completions',
       {
-        model: 'openrouter/free',
+        model,
         messages: [systemPrompt, ...messages],
-        max_tokens: 300,
+        max_tokens: 800,
+        reasoning: { enabled: false },
       },
       {
-        timeout: 10000,
+        timeout: 15000,
         headers: {
           'Authorization': `Bearer ${process.env.OPENROUTER_API_KEY}`,
           'Content-Type': 'application/json',
