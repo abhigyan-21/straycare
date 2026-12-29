@@ -157,7 +157,7 @@ const Register = () => {
             const data = await sendRegistrationOtp(formData.email);
             setVerificationToken(data.verificationToken);
             setShowOtpModal(true);
-            setResendTimer(30);
+            setResendTimer(data.cooldownSeconds || 60);
             setOtpDigits(['', '', '', '', '', '']);
             // Wait for render, then focus first input
             setTimeout(() => {
@@ -180,7 +180,7 @@ const Register = () => {
         try {
             const data = await sendRegistrationOtp(formData.email);
             setVerificationToken(data.verificationToken);
-            setResendTimer(30);
+            setResendTimer(data.cooldownSeconds || 60);
             setOtpDigits(['', '', '', '', '', '']);
             otpInputsRef.current[0]?.focus();
             alert("A new Email OTP has been sent!");

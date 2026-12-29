@@ -19,23 +19,38 @@ Response rules:
 Context: Users are Indian citizens, may be reporting stray animals on the street, seeking adoption help, or dealing with injured/sick animals.`
     };
 
+    if (!process.env.OPENROUTER_API_KEY) {
+      throw new Error('OPENROUTER_API_KEY is not configured');
+    }
+
+    const model = (process.env.OPENROUTER_MODEL || 'openrouter/free').trim() || 'openrouter/free';
+
     const response = await axios.post(
       'https://openrouter.ai/api/v1/chat/completions',
       {
-        model: 'openrouter/free',
+        model,
         messages: [systemPrompt, ...messages],
+        max_tokens: 800,
+        reasoning: { enabled: false },
       },
       {
+        timeout: 15000,
         headers: {
           'Authorization': `Bearer ${process.env.OPENROUTER_API_KEY}`,
           'Content-Type': 'application/json',
-          'HTTP-Referer': 'http://localhost:5173',
-          'X-Title': 'StrayCare',
+          'HTTP-Referer': process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',')[0] : 'http://localhost:5173',
+          'X-Title': 'Furzo',
         }
       }
     );
 
-    return response.data.choices[0].message.content;
+    const content = response.data?.choices?.[0]?.message?.content;
+    if (typeof content !== 'string' || !content.trim()) {
+      const err = new Error('Empty response from OpenRouter');
+      err.code = 'EMPTY_RESPONSE';
+      throw err;
+    }
+    return content.trim();
   }
 }
 

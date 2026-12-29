@@ -1,5 +1,7 @@
 const prisma = require('../../db/prisma');
 const { sendEmail } = require('../../services/email.service');
+const { SAFE_USER_SELECT } = require('../../utils/serializers');
+const { escapeHtml } = require('../../utils/escapeHtml');
 
 /**
  * @desc Get administrative analytics statistics
@@ -25,11 +27,29 @@ const getStats = async (req, res) => {
     });
 
     const donationsSum = await prisma.donation.aggregate({
-      where: { status: 'SUCCESS' },
-      _sum: { amount: true }
+      where: {
+        status: 'WEBHOOK_VERIFIED',
+        NOT: [
+          { razorpayPaymentLinkId: { startsWith: 'mock-intent-' } },
+          { razorpayPaymentLinkId: { startsWith: 'MOCK_DEMO_' } },
+        ],
+      },
+      _sum: { grossAmount: true },
     });
-    const fundingAmount = donationsSum._sum.amount || 0;
+    const fundingAmount = Number(donationsSum._sum.grossAmount || 0);
     const fundingFormatted = `₹${fundingAmount.toLocaleString('en-IN')}`;
+
+    const mockDonationsSum = await prisma.donation.aggregate({
+      where: {
+        OR: [
+          { razorpayPaymentLinkId: { startsWith: 'mock-intent-' } },
+          { razorpayPaymentLinkId: { startsWith: 'MOCK_DEMO_' } },
+        ],
+      },
+      _sum: { grossAmount: true },
+    });
+    const mockFundingAmount = Number(mockDonationsSum._sum.grossAmount || 0);
+    const mockFundingFormatted = `₹${mockFundingAmount.toLocaleString('en-IN')}`;
 
     const monthNames = [
       "January", "February", "March", "April", "May", "June",
@@ -109,6 +129,7 @@ const getStats = async (req, res) => {
       rescues: rescuesCount,
       urgentReports: urgentReportsCount,
       funding: fundingFormatted,
+      mockFunding: mockFundingFormatted,
       month: currentMonthStr,
       recentActivity
     });
@@ -125,8 +146,20 @@ const getStats = async (req, res) => {
  */
 const getUsers = async (req, res) => {
   try {
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 200);
+    const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
     const dbUsers = await prisma.user.findMany({
-      orderBy: { createdAt: 'desc' }
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
+        status: true,
+        createdAt: true,
+      },
+      orderBy: { createdAt: 'desc' },
+      take: limit,
+      skip: (page - 1) * limit,
     });
 
     const users = dbUsers.map(u => {
@@ -226,7 +259,8 @@ const updateUserStatus = async (req, res) => {
 
     const updatedUser = await prisma.user.update({
       where: { id },
-      data: { status }
+      data: { status },
+      select: SAFE_USER_SELECT,
     });
 
     // If we are activating a user, let's check their role and partner status
@@ -246,7 +280,7 @@ const updateUserStatus = async (req, res) => {
           html: `
             <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #f0f0f0; border-radius: 8px;">
               <h2 style="color: #346c02; text-align: center;">Partner Application Approved!</h2>
-              <p>Dear Admin/Representative of ${updatedUser.name},</p>
+              <p>Dear Admin/Representative of ${escapeHtml(updatedUser.name)},</p>
               <p>Congratulations! Your partner registration application with Furzo has been successfully reviewed and approved.</p>
               <p>You can now log in to the Furzo Veterinary Portal , "furzo.vercel.app/vet" to manage adoption requests, track rescues, and update medical statuses of stray animals under your care.</p>
               <div style="text-align: center; margin: 30px 0;">
@@ -268,7 +302,7 @@ const updateUserStatus = async (req, res) => {
         html: `
           <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #f0f0f0; border-radius: 8px;">
             <h2 style="color: #c93b2b; text-align: center;">Partner Application Update</h2>
-            <p>Dear Admin/Representative of ${updatedUser.name},</p>
+            <p>Dear Admin/Representative of ${escapeHtml(updatedUser.name)},</p>
             <p>Thank you for submitting a partner application to StrayCare.</p>
             <p>After reviewing the registration details, we regret to inform you that your application has been rejected at this time.</p>
             <p>This could be due to incorrect details, unverified license numbers, or formatting issues. You are welcome to submit a new application with corrected details, or contact our support team if you believe this was an error.</p>
@@ -489,26 +523,51 @@ const getReports = async (req, res) => {
 
     const donationsSum = await prisma.donation.aggregate({
       where: {
-        status: 'SUCCESS',
-        ...dateQuery
+        status: 'WEBHOOK_VERIFIED',
+        NOT: [
+          { razorpayPaymentLinkId: { startsWith: 'mock-intent-' } },
+          { razorpayPaymentLinkId: { startsWith: 'MOCK_DEMO_' } },
+        ],
+        ...dateQuery,
       },
-      _sum: { amount: true }
+      _sum: { grossAmount: true },
     });
-    const totalDonations = donationsSum._sum.amount || 0;
+    const totalDonations = Number(donationsSum._sum.grossAmount || 0);
     const donationsFormatted = `₹${totalDonations.toLocaleString('en-IN')}`;
 
+    const mockSum = await prisma.donation.aggregate({
+      where: {
+        OR: [
+          { razorpayPaymentLinkId: { startsWith: 'mock-intent-' } },
+          { razorpayPaymentLinkId: { startsWith: 'MOCK_DEMO_' } },
+        ],
+        ...dateQuery,
+      },
+      _sum: { grossAmount: true },
+    });
+    const mockDonationsFormatted = `₹${Number(mockSum._sum.grossAmount || 0).toLocaleString('en-IN')}`;
+
     const campaigns = await prisma.campaign.findMany({
-      orderBy: { createdAt: 'desc' }
+      orderBy: { createdAt: 'desc' },
+      take: 100,
     });
 
     const campaignSummary = campaigns.map(c => {
-      const efficiency = c.goalAmount > 0 ? Math.round((c.raisedAmount / c.goalAmount) * 100) : 0;
+      const goal = Number(c.goalAmount || 0);
+      const raised = Number(c.raisedAmount || 0);
+      const efficiency = goal > 0 ? Math.round((raised / goal) * 100) : 0;
       return {
         id: c.id,
         name: c.title,
-        goal: `₹${c.goalAmount.toLocaleString('en-IN')}`,
-        raised: `₹${c.raisedAmount.toLocaleString('en-IN')}`,
-        status: c.status === 'APPROVED' ? 'Active' : c.status === 'PENDING' ? 'Ongoing' : 'Inactive',
+        goal: `₹${goal.toLocaleString('en-IN')}`,
+        raised: `₹${raised.toLocaleString('en-IN')}`,
+        status: (c.status === 'ACTIVE' || c.status === 'ENDING_SOON')
+          ? 'Active'
+          : c.status === 'DRAFT'
+            ? 'Ongoing'
+            : c.status === 'COMPLETED'
+              ? 'Completed'
+              : 'Inactive',
         efficiency: `${efficiency}%`
       };
     });
@@ -518,6 +577,7 @@ const getReports = async (req, res) => {
       rescues: rescuesCount,
       userGrowth,
       donations: donationsFormatted,
+      mockDonations: mockDonationsFormatted,
       campaigns: campaignSummary
     });
   } catch (error) {
@@ -662,7 +722,8 @@ const updateUserRole = async (req, res) => {
       data: { 
         role,
         partnerId: newPartnerId
-      }
+      },
+      select: SAFE_USER_SELECT,
     });
 
     res.json({ success: true, user: updatedUser });

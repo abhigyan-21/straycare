@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import { useAuthStore } from '../store/authStore';
 import { getFirebaseMessaging } from '../services/firebase';
 import { getToken, onMessage } from 'firebase/messaging';
@@ -9,49 +9,57 @@ import '../styles/NotificationPrompt.css';
 const NotificationHandler = () => {
   const { isLoggedIn, user } = useAuthStore();
   const [showPrompt, setShowPrompt] = useState(false);
+  const lastRegisteredRef = useRef(null);
 
   const requestPermissionAndToken = useCallback(async () => {
     if (typeof Notification === 'undefined') return;
+    if (!user?.id || user.pushNotificationsEnabled === false) return;
     try {
       const permission = await Notification.requestPermission();
       if (permission === 'granted') {
         setShowPrompt(false);
         const messaging = await getFirebaseMessaging();
         if (!messaging) return;
-        const currentToken = await getToken(messaging, { 
-          // vapidKey: 'YOUR_PUBLIC_VAPID_KEY_HERE' 
-        });
-        
+        const currentToken = await getToken(messaging);
+
         if (currentToken) {
-          // Send the token to your server
+          const dedupKey = `${user.id}:${currentToken}`;
+          if (lastRegisteredRef.current === dedupKey) return;
           await api.post('/users/fcm-token', { fcmToken: currentToken });
-          console.log('FCM Token registered successfully');
-        } else {
-          console.log('No registration token available.');
+          lastRegisteredRef.current = dedupKey;
         }
       } else {
-        // User denied or dismissed the native prompt
         setShowPrompt(false);
         sessionStorage.setItem('notificationPromptDismissed', 'true');
       }
     } catch (error) {
+      if (error?.response?.data?.code === 'PUSH_NOTIFICATIONS_DISABLED') {
+        setShowPrompt(false);
+        return;
+      }
       console.error('An error occurred while retrieving token. ', error);
       setShowPrompt(false);
     }
-  }, []);
+  }, [user]);
 
   useEffect(() => {
-    // Only handle notifications for logged in, verified users
-    if (isLoggedIn && user && user.isEmailVerified) {
-      if (typeof Notification !== 'undefined') {
-        if (Notification.permission === 'default' && !sessionStorage.getItem('notificationPromptDismissed')) {
-          // Show our custom UI prompt instead of immediately asking the browser
-          // eslint-disable-next-line react-hooks/set-state-in-effect
-          setShowPrompt(true);
-        } else if (Notification.permission === 'granted') {
-          // Already granted, just ensure we have the token
-          requestPermissionAndToken();
-        }
+    // Only handle notifications for logged-in, verified users who have NOT disabled push notifications
+    if (!isLoggedIn || !user || !user.isEmailVerified) {
+      lastRegisteredRef.current = null;
+      return;
+    }
+
+    if (user.pushNotificationsEnabled === false) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setShowPrompt(false);
+      return;
+    }
+
+    if (typeof Notification !== 'undefined') {
+      if (Notification.permission === 'default' && !sessionStorage.getItem('notificationPromptDismissed')) {
+        setShowPrompt(true);
+      } else if (Notification.permission === 'granted') {
+        requestPermissionAndToken();
       }
     }
   }, [isLoggedIn, user, requestPermissionAndToken]);

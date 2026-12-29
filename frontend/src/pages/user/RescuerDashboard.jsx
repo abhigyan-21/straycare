@@ -7,6 +7,7 @@ import { useAuthStore } from '../../store/authStore';
 import apiClient from '../../services/api';
 import io from 'socket.io-client';
 import AIVisionInsights from '../../components/AIVisionInsights';
+import '../../styles/RescueReportCard.css';
 
 // Sub-component to reverse geocode lat/lng to readable address
 const ReportAddress = ({ lat, lng, fallbackAddress }) => {
@@ -71,7 +72,7 @@ const POLL_INTERVAL_MS = 15000;
 function RescuerDashboard() {
   const navigate = useNavigate();
   const { user } = useAuthStore();
-  const [rescuerPos, setRescuerPos] = useState(null);
+  const [, setRescuerPos] = useState(null);
   const rescuerPosRef = useRef(null); // stable ref so callbacks always have latest coords
   const [sortedReports, setSortedReports] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -171,7 +172,16 @@ function RescuerDashboard() {
 
   // Socket: real-time instant updates targeted to nearby rescuers
   useEffect(() => {
+    let token = null;
+    try {
+      const raw = localStorage.getItem('straycare_user');
+      token = raw ? JSON.parse(raw)?.state?.token || null : null;
+    } catch {
+      token = null;
+    }
+
     socketRef.current = io(SOCKET_URL, {
+      auth: token ? { token } : undefined,
       reconnection: true,
       reconnectionAttempts: Infinity,
       reconnectionDelay: 1000,
@@ -262,54 +272,61 @@ function RescuerDashboard() {
             </div>
           ) : (
             sortedReports.map(report => (
-              <div key={report.id} className="rescue-card">
-                <div className="pet-pic-placeholder">
-                  {report.mediaUrls && report.mediaUrls[0] ? (
-                    <img src={report.mediaUrls[0]} alt="pet preview" style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: '12px' }} />
-                  ) : (
-                    'pet pic'
-                  )}
+              <div key={report.id} className="rrc-card">
+                <div className="rrc-top">
+                  <div className="rrc-media">
+                    {report.mediaUrls && report.mediaUrls[0] ? (
+                      <img src={report.mediaUrls[0]} alt="Reported animal" />
+                    ) : (
+                      <span>No image</span>
+                    )}
+                  </div>
+
+                  <div className="rrc-details">
+                    <div className="rrc-field">
+                      <span className="rrc-label">Report</span>
+                      <p className="rrc-value">{report.type ? `${report.type}: ` : ''}{report.description}</p>
+                    </div>
+                    <div className="rrc-field">
+                      <span className="rrc-label">Location</span>
+                      <p className="rrc-value">
+                        <ReportAddress
+                          lat={report.locationLat !== undefined ? report.locationLat : report.location?.[0]}
+                          lng={report.locationLng !== undefined ? report.locationLng : report.location?.[1]}
+                          fallbackAddress={report.address}
+                        />
+                        {' '}({report.distance ? `${report.distance} km away` : 'distance unknown'})
+                      </p>
+                    </div>
+                    <div className="rrc-meta-row">
+                      <div className="rrc-field">
+                        <span className="rrc-label">Reported by</span>
+                        <p className="rrc-value">{report.reporter?.name || report.reportedBy || 'Anonymous'}</p>
+                      </div>
+                      <div className="rrc-field">
+                        <span className="rrc-label">Contact</span>
+                        <p className="rrc-value">{report.reporter?.phone || report.contact || 'N/A'}</p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="rrc-actions">
+                    <button
+                      className="rescue-btn"
+                      onClick={() => handleAcceptRescue(report.id, report.assignedRescuerId === user?.id)}
+                    >
+                      {report.assignedRescuerId === user?.id
+                        ? (report.status === 'RESCUED' ? 'Resume Rescue' : 'Track Rescue')
+                        : "I'll Rescue"}
+                    </button>
+                  </div>
                 </div>
 
-                <div className="rescue-details">
-                  <div className="detail-block">
-                    <strong>Report:</strong>
-                    <p>{report.type ? `${report.type}: ` : ''}{report.description}</p>
+                {report.aiVisionData && (
+                  <div className="rrc-ai-section">
+                    <AIVisionInsights aiData={report.aiVisionData} defaultExpanded={false} />
                   </div>
-                  {report.aiVisionData && (
-                    <AIVisionInsights aiData={report.aiVisionData} />
-                  )}
-                  <div className="detail-block">
-                    <strong>Location:</strong>
-                    <p>
-                      <ReportAddress
-                        lat={report.locationLat !== undefined ? report.locationLat : report.location?.[0]}
-                        lng={report.locationLng !== undefined ? report.locationLng : report.location?.[1]}
-                        fallbackAddress={report.address}
-                      />
-                      {' '}({report.distance ? `${report.distance} km away` : 'distance unknown'})
-                    </p>
-                  </div>
-                  <div className="detail-block">
-                    <strong>Reported By:</strong>
-                    <p>{report.reporter?.name || report.reportedBy || 'Anonymous'}</p>
-                  </div>
-                  <div className="detail-block">
-                    <strong>Contact:</strong>
-                    <p>{report.reporter?.phone || report.contact || 'N/A'}</p>
-                  </div>
-                </div>
-
-                <div className="rescue-actions">
-                  <button
-                    className="rescue-btn"
-                    onClick={() => handleAcceptRescue(report.id, report.assignedRescuerId === user?.id)}
-                  >
-                    {report.assignedRescuerId === user?.id
-                      ? (report.status === 'RESCUED' ? 'Resume Rescue' : 'Track Rescue')
-                      : "I'll Rescue"}
-                  </button>
-                </div>
+                )}
               </div>
             ))
           )}

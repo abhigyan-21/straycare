@@ -1,0 +1,156 @@
+/* Shared responsive rescue report card layout for Rescuer & Vet/Clinic portals */
+
+.rrc-card {
+    background: #ffffff;
+    border: 1px solid #D5E7C9;
+    border-radius: 20px;
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    width: 100%;
+    box-sizing: border-box;
+    box-shadow: 0 4px 16px rgba(37, 51, 34, 0.05);
+    overflow: hidden;
+}
+
+.rrc-top {
+    display: grid;
+    grid-template-columns: 180px minmax(0, 1fr) auto;
+    gap: 20px;
+    align-items: start;
+}
+
+.rrc-media {
+    width: 100%;
+    aspect-ratio: 1;
+    border-radius: 14px;
+    overflow: hidden;
+    background: #EDF6E6;
+    border: 1px solid #D5E7C9;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #65725E;
+    font-size: 0.88rem;
+    font-weight: 500;
+}
+
+.rrc-media img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+
+.rrc-details {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+}
+
+.rrc-meta-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 20px;
+    font-size: 0.9rem;
+    color: #354031;
+}
+
+.rrc-field {
+    min-width: 0;
+}
+
+.rrc-label {
+    display: block;
+    font-size: 0.74rem;
+    font-weight: 600;
+    color: #65725E;
+    margin-bottom: 2px;
+}
+
+.rrc-value {
+    margin: 0;
+    font-size: 0.92rem;
+    line-height: 1.48;
+    color: #253322;
+    word-break: break-word;
+}
+
+.rrc-actions {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    justify-content: flex-start;
+    gap: 10px;
+    min-width: 150px;
+}
+
+.rrc-actions .rescue-btn {
+    width: 100%;
+    text-align: center;
+    white-space: nowrap;
+}
+
+.rrc-ai-section {
+    width: 100%;
+    padding-top: 14px;
+    border-top: 1px solid #E3EEDB;
+}
+
+/* Tablet: keep image + details side-by-side, move actions cleanly below details */
+@media (max-width: 1024px) {
+    .rrc-top {
+        grid-template-columns: 150px minmax(0, 1fr);
+        gap: 16px;
+    }
+
+    .rrc-actions {
+        grid-column: 1 / -1;
+        flex-direction: row;
+        align-items: center;
+        justify-content: flex-start;
+        flex-wrap: wrap;
+        min-width: 0;
+    }
+
+    .rrc-actions .rescue-btn {
+        width: auto;
+        min-width: 160px;
+    }
+}
+
+/* Mobile: single-column stacked layout, full-width buttons, zero overflow */
+@media (max-width: 767px) {
+    .rrc-card {
+        padding: 14px;
+        border-radius: 16px;
+        gap: 14px;
+    }
+
+    .rrc-top {
+        grid-template-columns: 1fr;
+        gap: 14px;
+    }
+
+    .rrc-media {
+        aspect-ratio: 16 / 10;
+        max-height: 240px;
+    }
+
+    .rrc-meta-row {
+        flex-direction: column;
+        gap: 8px;
+    }
+
+    .rrc-actions {
+        width: 100%;
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .rrc-actions .rescue-btn {
+        width: 100%;
+    }
+}

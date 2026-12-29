@@ -3,12 +3,23 @@ import { Helmet } from 'react-helmet-async';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useRescueStore } from '../../store/rescueStore';
 import { useAuthStore } from '../../store/authStore';
-import { MapContainer, TileLayer, Marker, Popup, Polyline, useMap } from 'react-leaflet';
+import { MapContainer, Marker, Popup, Polyline } from 'react-leaflet';
 import L from 'leaflet';
 import AIVisionInsights from '../../components/AIVisionInsights';
 import '../../styles/user/RescuerPages.css';
 import apiClient, { getPartner } from '../../services/api';
 import ActionLoader from '../../components/ActionLoader';
+import {
+  extractCoords,
+  fetchOsrmRoute,
+  getDistanceKm,
+  normalizeCoords,
+} from '../../utils/mapHelpers';
+import {
+  MapRecenter,
+  MapResizeHandler,
+  ResilientTileLayer,
+} from '../../components/map/TrackingMapLayers';
 
 // Reuse Icons from LiveTracking
 import ambulanceImg from '../../assets/images/ambulance.webp';
@@ -19,17 +30,6 @@ const ambulanceIcon = new L.Icon({ iconUrl: ambulanceImg, iconSize: [60, 40], ic
 const hospitalIcon = new L.Icon({ iconUrl: hospitalImg, iconSize: [50, 50], iconAnchor: [25, 50] });
 const strayIcon = new L.Icon({ iconUrl: pickupImg, iconSize: [45, 45], iconAnchor: [22, 45] });
 
-function getDistance(lat1, lon1, lat2, lon2) {
-  const R = 6371; // Earth's radius in km
-  const dLat = (lat2 - lat1) * (Math.PI / 180);
-  const dLon = (lon2 - lon1) * (Math.PI / 180);
-  const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(lat1 * (Math.PI / 180)) * Math.cos(lat2 * (Math.PI / 180)) *
-    Math.sin(dLon / 2) * Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return R * c; // Distance in km
-}
-
 function RescuerNavigation() {
   const { reportId } = useParams();
   const { startRescue, endRescue, updateRescueEta } = useRescueStore();
@@ -38,10 +38,11 @@ function RescuerNavigation() {
 
   const [report, setReport] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
-  const [rescuerPos, setRescuerPos] = useState([30.7200, 76.7600]); // Mock starting pos, updated via geolocation
+  const [rescuerPos, setRescuerPos] = useState(null); // Populated strictly from live geolocation
   const [initialPos, setInitialPos] = useState(null);
   const [stage, setStage] = useState('TO_STRAY'); // 'TO_STRAY' or 'TO_HOSPITAL'
   const [route, setRoute] = useState([]);
+  const [routeUnavailable, setRouteUnavailable] = useState(false);
   const [resolvedAddress, setResolvedAddress] = useState('Fetching location address...');
   const [nearestClinic, setNearestClinic] = useState(null);
 
@@ -84,10 +85,10 @@ function RescuerNavigation() {
     }
 
     const handleSuccess = (position) => {
-      const lat = position.coords.latitude;
-      const lng = position.coords.longitude;
-      setRescuerPos([lat, lng]);
-      setInitialPos(prev => prev || [lat, lng]);
+      const coords = normalizeCoords(position?.coords?.latitude, position?.coords?.longitude);
+      if (!coords) return;
+      setRescuerPos(coords);
+      setInitialPos((prev) => prev || coords);
     };
 
     const handleError = (error) => {
@@ -116,26 +117,24 @@ function RescuerNavigation() {
 
   // Compute location arrays safely (memoized to stabilize references)
   const reportLocation = useMemo(() => {
-    return report
-      ? (report.location || [report.locationLat, report.locationLng])
-      : null;
+    return report ? extractCoords(report) : null;
   }, [report]);
 
   const rescuerPartner = getPartner(report?.rescuer);
   const userPartner = getPartner(user);
   const reportPartner = getPartner(report);
   const assignedHospitalLocation = useMemo(() => {
-    return rescuerPartner?.lat && rescuerPartner?.lng
-      ? [rescuerPartner.lat, rescuerPartner.lng]
-      : userPartner?.lat && userPartner?.lng
-        ? [userPartner.lat, userPartner.lng]
-        : reportPartner?.lat && reportPartner?.lng
-          ? [reportPartner.lat, reportPartner.lng]
-          : null;
+    return (
+      normalizeCoords(rescuerPartner?.lat, rescuerPartner?.lng) ||
+      normalizeCoords(userPartner?.lat, userPartner?.lng) ||
+      normalizeCoords(reportPartner?.lat, reportPartner?.lng) ||
+      null
+    );
   }, [rescuerPartner?.lat, rescuerPartner?.lng, userPartner?.lat, userPartner?.lng, reportPartner?.lat, reportPartner?.lng]);
 
   const hospitalLocation = useMemo(() => {
-    return assignedHospitalLocation || (nearestClinic ? [nearestClinic.lat, nearestClinic.lng] : null);
+    const clinicCoords = nearestClinic ? normalizeCoords(nearestClinic.lat, nearestClinic.lng) : null;
+    return assignedHospitalLocation || clinicCoords;
   }, [assignedHospitalLocation, nearestClinic]);
 
   // Fetch nearest clinic if none is explicitly assigned
@@ -151,8 +150,10 @@ function RescuerNavigation() {
           let nearest = null;
           let minDistance = Infinity;
           for (const clinic of clinics) {
-            const dist = getDistance(reportLocation[0], reportLocation[1], clinic.lat, clinic.lng);
-            if (dist < minDistance) {
+            const clinicCoords = normalizeCoords(clinic?.lat, clinic?.lng);
+            if (!clinicCoords) continue;
+            const dist = getDistanceKm(reportLocation, clinicCoords);
+            if (dist !== null && dist < minDistance) {
               minDistance = dist;
               nearest = clinic;
             }
@@ -166,29 +167,36 @@ function RescuerNavigation() {
     fetchNearestClinic();
   }, [assignedHospitalLocation, reportLocation]);
 
-  // Resolve human-readable address
+  // Resolve human-readable address (correctly handles 0-valued coords)
   useEffect(() => {
     if (!report) return;
     if (report.address) {
       setResolvedAddress(report.address);
       return;
     }
-    const lat = report.locationLat !== undefined ? report.locationLat : report.location?.[0];
-    const lng = report.locationLng !== undefined ? report.locationLng : report.location?.[1];
-    if (!lat || !lng) {
-      setResolvedAddress('No coordinates provided');
+    const coords = extractCoords(report);
+    if (!coords) {
+      setResolvedAddress('No valid coordinates provided');
       return;
     }
+    const [lat, lng] = coords;
+    const controller = new AbortController();
     const fetchAddress = async () => {
       try {
-        const response = await fetch(`https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat}&longitude=${lng}&localityLanguage=en`);
+        const response = await fetch(
+          `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat}&longitude=${lng}&localityLanguage=en`,
+          { signal: controller.signal }
+        );
+        if (!response.ok) throw new Error('Reverse geocode failed');
         const data = await response.json();
         setResolvedAddress(`${data.locality || data.city || 'Unknown Location'}, ${data.principalSubdivision || data.countryName}`);
-      } catch {
+      } catch (err) {
+        if (err?.name === 'AbortError') return;
         setResolvedAddress(`Lat: ${lat.toFixed(4)}, Lng: ${lng.toFixed(4)}`);
       }
     };
     fetchAddress();
+    return () => controller.abort();
   }, [report]);
 
   useEffect(() => {
@@ -197,12 +205,11 @@ function RescuerNavigation() {
     }
   }, [reportId, startRescue]);
 
-  // Update live coordinates in database
+  // Update live coordinates in database (only when real geolocation is available)
   useEffect(() => {
-    if (!reportId) return;
+    if (!reportId || !rescuerPos) return;
 
-    const rescuerLat = rescuerPos[0];
-    const rescuerLng = rescuerPos[1];
+    const [rescuerLat, rescuerLng] = rescuerPos;
 
     const updateDBLocation = async () => {
       try {
@@ -220,33 +227,38 @@ function RescuerNavigation() {
     return () => clearTimeout(timer);
   }, [rescuerPos, reportId]);
 
-  // Fetch Route from OSRM (using static initial position to avoid rate limits)
+  // Fetch Route from OSRM with timeout & cancellation
   useEffect(() => {
     if (!reportLocation || !initialPos) return;
 
+    const start = initialPos;
+    const end = stage === 'TO_STRAY' ? reportLocation : hospitalLocation;
+    if (!start || !end) return;
+
+    const controller = new AbortController();
+    let cancelled = false;
+
     const fetchRoute = async () => {
-      const start = initialPos;
-      const end = stage === 'TO_STRAY' ? reportLocation : hospitalLocation;
+      setRouteUnavailable(false);
+      const result = await fetchOsrmRoute(start, end, { timeoutMs: 8000, signal: controller.signal });
+      if (cancelled) return;
 
-      if (!start || !end) return;
-
-      try {
-        const url = `https://router.project-osrm.org/route/v1/driving/${start[1]},${start[0]};${end[1]},${end[0]}?overview=full&geometries=geojson`;
-        const res = await fetch(url);
-        const data = await res.json();
-
-        if (data.routes && data.routes[0]) {
-          const coords = data.routes[0].geometry.coordinates.map(c => [c[1], c[0]]);
-          setRoute(coords);
-          // Update the floating rescue button ETA with real driving time
-          const etaMins = Math.ceil(data.routes[0].duration / 60);
-          updateRescueEta(etaMins);
+      if (result) {
+        setRoute(result.coords);
+        if (result.durationMins !== null) {
+          updateRescueEta(result.durationMins);
         }
-      } catch (err) {
-        console.error("Routing error:", err);
+      } else {
+        setRoute([]);
+        setRouteUnavailable(true);
       }
     };
     fetchRoute();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
   }, [
     stage,
     reportLocation,
@@ -259,8 +271,9 @@ function RescuerNavigation() {
     const destination = stage === 'TO_STRAY' ? reportLocation : hospitalLocation;
     if (!destination) return;
 
-    const url = `https://www.google.com/maps/dir/?api=1&origin=${rescuerPos[0]},${rescuerPos[1]}&destination=${destination[0]},${destination[1]}&travelmode=driving`;
-    window.open(url, '_blank');
+    const originParam = rescuerPos ? `&origin=${rescuerPos[0]},${rescuerPos[1]}` : '';
+    const url = `https://www.google.com/maps/dir/?api=1${originParam}&destination=${destination[0]},${destination[1]}&travelmode=driving`;
+    window.open(url, '_blank', 'noopener,noreferrer');
   };
 
   const handleConfirmPickup = async () => {
@@ -319,11 +332,6 @@ function RescuerNavigation() {
               <strong>Report:</strong>
               <p>{report.type ? `${report.type}: ` : ''}{report.description}</p>
             </div>
-            {report.aiVisionData && (
-              <div style={{ marginTop: '-5px', marginBottom: '10px' }}>
-                <AIVisionInsights aiData={report.aiVisionData} />
-              </div>
-            )}
             <div className="detail-block">
               <strong>Location:</strong>
               <p>{resolvedAddress}</p>
@@ -333,6 +341,12 @@ function RescuerNavigation() {
               <p>{report.reporter?.phone || 'N/A'}</p>
             </div>
           </div>
+
+          {report.aiVisionData && (
+            <div style={{ width: '100%', marginTop: '12px', marginBottom: '12px' }}>
+              <AIVisionInsights aiData={report.aiVisionData} defaultExpanded={true} />
+            </div>
+          )}
 
           <div className="nav-actions">
             {stage === 'TO_STRAY' ? (
@@ -351,25 +365,41 @@ function RescuerNavigation() {
         </div>
 
         <div className="nav-map-container">
-          {reportLocation && (
-            <MapContainer center={rescuerPos} zoom={15} style={{ height: '100%', width: '100%' }}>
-              <TileLayer
-                url="https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png"
-                attribution='&copy; CARTO'
-              />
+          {!(rescuerPos || reportLocation || hospitalLocation) ? (
+            <div className="nav-map-fallback">
+              Rescue location coordinates are unavailable for this report.
+            </div>
+          ) : (
+            <MapContainer
+              center={rescuerPos || reportLocation || hospitalLocation}
+              zoom={15}
+              style={{ height: '100%', width: '100%' }}
+            >
+              <ResilientTileLayer />
+              <MapResizeHandler />
 
               {route.length > 0 && (
                 <Polyline positions={route} color={stage === 'TO_STRAY' ? '#2196F3' : '#3eba11'} weight={6} />
               )}
 
-              <Marker position={reportLocation} icon={strayIcon}><Popup>Stray Animal</Popup></Marker>
+              {reportLocation && (
+                <Marker position={reportLocation} icon={strayIcon}><Popup>Stray Animal</Popup></Marker>
+              )}
               {hospitalLocation && (
                 <Marker position={hospitalLocation} icon={hospitalIcon}><Popup>Clinic</Popup></Marker>
               )}
-              <Marker position={rescuerPos} icon={ambulanceIcon} zIndexOffset={1000}><Popup>Your Location</Popup></Marker>
+              {rescuerPos && (
+                <Marker position={rescuerPos} icon={ambulanceIcon} zIndexOffset={1000}><Popup>Your Location</Popup></Marker>
+              )}
 
-              <MapRecenter center={rescuerPos} />
+              <MapRecenter center={rescuerPos || reportLocation || hospitalLocation} duration={0.5} />
             </MapContainer>
+          )}
+
+          {routeUnavailable && (
+            <div className="nav-route-notice">
+              Route unavailable — use Google Maps for turn-by-turn directions.
+            </div>
           )}
 
           <div className="map-overlay-info">
@@ -380,12 +410,6 @@ function RescuerNavigation() {
       </div>
     </>
   );
-}
-
-function MapRecenter({ center }) {
-  const map = useMap();
-  useEffect(() => { map.panTo(center, { animate: true, duration: 0.5 }); }, [center, map]);
-  return null;
 }
 
 export default RescuerNavigation;

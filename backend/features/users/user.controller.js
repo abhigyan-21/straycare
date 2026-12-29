@@ -1,7 +1,19 @@
 const prisma = require('../../db/prisma');
 const { sendEmail } = require('../../services/email.service');
 const { generateToken } = require('../auth/auth.middleware');
-const { generateOTP } = require('../../utils/otp');
+const otpService = require('../../services/otp.service');
+const { OTP_PURPOSES, OtpServiceError } = otpService;
+const { escapeHtml } = require('../../utils/escapeHtml');
+
+const handleOtpError = (err, res) => {
+  if (err instanceof OtpServiceError) {
+    if (err.meta && err.meta.retryAfterSeconds) {
+      res.set('Retry-After', String(err.meta.retryAfterSeconds));
+    }
+    return res.status(err.statusCode).json({ error: err.message });
+  }
+  throw err;
+};
 /**
  * @desc Get all rescuers linked to the current vet's partner
  * @route GET /api/users/rescuers
@@ -81,31 +93,52 @@ const requestAddRescuerOtp = async (req, res) => {
       }
     }
 
-    const { otp, expiry } = generateOTP();
+    const normalizedEmail = otpService.normalizeIdentifier(userToPromote.email);
+    const binding = `add-rescuer:${vetUser.partnerId}:${normalizedEmail}`;
 
-    await prisma.user.update({
-      where: { id: userToPromote.id },
-      data: {
-        emailOtp: otp,
-        emailOtpExpiry: expiry
-      }
-    });
+    let otpData;
+    try {
+      otpData = await otpService.issueOtp({
+        purpose: OTP_PURPOSES.ADD_RESCUER,
+        identifier: userToPromote.id,
+        binding,
+      });
+    } catch (otpErr) {
+      return handleOtpError(otpErr, res);
+    }
 
     const partnerName = vetUser.partner ? vetUser.partner.name : 'A clinic';
     const emailBody = `
       <h1>Rescuer Invitation</h1>
-      <p>Hello ${userToPromote.name || 'User'},</p>
-      <p><strong>${partnerName}</strong> is attempting to add you to their rescuer team on StrayCare.</p>
+      <p>Hello ${escapeHtml(userToPromote.name || 'User')},</p>
+      <p><strong>${escapeHtml(partnerName)}</strong> is attempting to add you to their rescuer team on StrayCare.</p>
       <p>Please share the following OTP with them to confirm your addition:</p>
-      <h2 style="font-size: 24px; letter-spacing: 2px;">${otp}</h2>
+      <h2 style="font-size: 24px; letter-spacing: 2px;">${otpData.otp}</h2>
       <p>This OTP is valid for 5 minutes.</p>
     `;
 
-    await sendEmail({
-      to: email,
-      subject: 'StrayCare - Rescuer Addition Verification',
-      html: emailBody
-    });
+    let emailResult;
+    try {
+      emailResult = await sendEmail({
+        to: email,
+        subject: 'StrayCare - Rescuer Addition Verification',
+        html: emailBody
+      });
+    } catch (sendErr) {
+      emailResult = { success: false, error: sendErr.message || String(sendErr) };
+    }
+
+    if (!emailResult || !emailResult.success) {
+      console.error(`❌ [OTP Error] Failed to send add-rescuer OTP email: ${emailResult?.error}`);
+      if (otpService.isDefinitiveEmailFailure(emailResult)) {
+        await otpService.rollbackOtp({
+          purpose: OTP_PURPOSES.ADD_RESCUER,
+          identifier: userToPromote.id,
+          nonce: otpData.nonce,
+        });
+        return res.status(502).json({ error: 'Failed to send verification email. Please try again.' });
+      }
+    }
 
     res.json({ message: 'OTP sent to the user successfully.' });
   } catch (error) {
@@ -156,31 +189,43 @@ const addRescuer = async (req, res) => {
       }
     }
 
-    if (userToPromote.emailOtp !== otp) {
-      return res.status(400).json({ error: 'Invalid OTP' });
+    const normalizedEmail = otpService.normalizeIdentifier(userToPromote.email);
+    const binding = `add-rescuer:${vetUser.partnerId}:${normalizedEmail}`;
+
+    try {
+      await otpService.verifyOtp({
+        purpose: OTP_PURPOSES.ADD_RESCUER,
+        identifier: userToPromote.id,
+        otp,
+        binding,
+      });
+    } catch (otpErr) {
+      return handleOtpError(otpErr, res);
     }
 
-    if (!userToPromote.emailOtpExpiry || new Date() > userToPromote.emailOtpExpiry) {
-      return res.status(400).json({ error: 'OTP has expired' });
+    // Update the user (never restore consumed OTP if DB update fails)
+    let updatedUser;
+    try {
+      updatedUser = await prisma.user.update({
+        where: { id: userToPromote.id },
+        data: {
+          role: 'RESCUER',
+          partnerId: vetUser.partnerId,
+          contact: contact || userToPromote.contact,
+        },
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          contact: true
+        }
+      });
+    } catch (dbErr) {
+      console.error('Database error adding rescuer after OTP consumption:', dbErr);
+      return res.status(500).json({
+        error: 'Verification code was accepted, but we could not add the rescuer right now. Please request a new OTP and try again.'
+      });
     }
-
-    // Update the user
-    const updatedUser = await prisma.user.update({
-      where: { id: userToPromote.id },
-      data: {
-        role: 'RESCUER',
-        partnerId: vetUser.partnerId,
-        contact: contact || userToPromote.contact,
-        emailOtp: null,
-        emailOtpExpiry: null
-      },
-      select: {
-        id: true,
-        name: true,
-        email: true,
-        contact: true
-      }
-    });
 
     res.json({ message: 'Rescuer added successfully', rescuer: updatedUser });
   } catch (error) {
@@ -358,37 +403,55 @@ const requestRescuerUpgradeOtp = async (req, res) => {
       return res.status(400).json({ error: 'Only USER role can request this upgrade' });
     }
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    const otpExpiry = new Date(Date.now() + 10 * 60 * 1000); // 10 mins
+    const normalizedEmail = otpService.normalizeIdentifier(user.email);
+    const binding = `rescuer-upgrade:${normalizedEmail}`;
 
-    await prisma.user.update({
-      where: { id: userId },
-      data: {
-        emailOtp: otp,
-        emailOtpExpiry: otpExpiry
-      }
-    });
+    let otpData;
+    try {
+      otpData = await otpService.issueOtp({
+        purpose: OTP_PURPOSES.RESCUER_UPGRADE,
+        identifier: user.id,
+        binding,
+      });
+    } catch (otpErr) {
+      return handleOtpError(otpErr, res);
+    }
 
-    console.log(`[DEV OTP] Rescuer Upgrade OTP for ${user.email} is: ${otp}`);
-
-    await sendEmail({
-      to: user.email,
-      subject: 'Your OTP for Rescuer Upgrade - StrayCare',
-      html: `
+    let emailResult;
+    try {
+      emailResult = await sendEmail({
+        to: user.email,
+        subject: 'Your OTP for Rescuer Upgrade - StrayCare',
+        html: `
         <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #f0f0f0; border-radius: 8px;">
           <h2 style="color: #c93b2b; text-align: center;">Rescuer Role Upgrade</h2>
-          <p>Dear ${user.name},</p>
+          <p>Dear ${escapeHtml(user.name)},</p>
           <p>You have requested to upgrade your account to a <strong>RESCUER</strong>.</p>
           <p>Please use the following One-Time Password (OTP) to complete the verification process:</p>
           <div style="text-align: center; margin: 30px 0;">
-            <span style="font-size: 32px; font-weight: bold; letter-spacing: 5px; color: #333; padding: 10px 20px; background-color: #f9f9f9; border-radius: 4px; border: 1px dashed #ccc;">${otp}</span>
+            <span style="font-size: 32px; font-weight: bold; letter-spacing: 5px; color: #333; padding: 10px 20px; background-color: #f9f9f9; border-radius: 4px; border: 1px dashed #ccc;">${otpData.otp}</span>
           </div>
           <p>This OTP is valid for 10 minutes. Do not share this with anyone.</p>
           <hr style="border: none; border-top: 1px solid #eee; margin: 20px 0;"/>
           <p style="font-size: 0.85rem; color: #888; text-align: center;">Best regards,<br/>The StrayCare Team</p>
         </div>
       `
-    }).catch(err => console.error('Failed to send OTP email:', err));
+      });
+    } catch (sendErr) {
+      emailResult = { success: false, error: sendErr.message || String(sendErr) };
+    }
+
+    if (!emailResult || !emailResult.success) {
+      console.error(`❌ [OTP Error] Failed to send rescuer upgrade OTP email: ${emailResult?.error}`);
+      if (otpService.isDefinitiveEmailFailure(emailResult)) {
+        await otpService.rollbackOtp({
+          purpose: OTP_PURPOSES.RESCUER_UPGRADE,
+          identifier: user.id,
+          nonce: otpData.nonce,
+        });
+        return res.status(502).json({ error: 'Failed to send verification email. Please try again.' });
+      }
+    }
 
     res.json({ message: 'OTP sent to your email successfully' });
   } catch (error) {
@@ -421,22 +484,34 @@ const verifyRescuerUpgradeOtp = async (req, res) => {
       return res.status(400).json({ error: 'Only USER role can perform this upgrade' });
     }
 
-    if (!user.emailOtp || user.emailOtp !== otp) {
-      return res.status(400).json({ error: 'Invalid OTP' });
+    const normalizedEmail = otpService.normalizeIdentifier(user.email);
+    const binding = `rescuer-upgrade:${normalizedEmail}`;
+
+    try {
+      await otpService.verifyOtp({
+        purpose: OTP_PURPOSES.RESCUER_UPGRADE,
+        identifier: user.id,
+        otp,
+        binding,
+      });
+    } catch (otpErr) {
+      return handleOtpError(otpErr, res);
     }
 
-    if (new Date() > new Date(user.emailOtpExpiry)) {
-      return res.status(400).json({ error: 'OTP has expired' });
+    let updatedUser;
+    try {
+      updatedUser = await prisma.user.update({
+        where: { id: userId },
+        data: {
+          role: 'RESCUER',
+        }
+      });
+    } catch (dbErr) {
+      console.error('Database error upgrading rescuer role after OTP consumption:', dbErr);
+      return res.status(500).json({
+        error: 'Verification code was accepted, but we could not upgrade your role right now. Please request a new OTP and try again.'
+      });
     }
-
-    const updatedUser = await prisma.user.update({
-      where: { id: userId },
-      data: {
-        role: 'RESCUER',
-        emailOtp: null,
-        emailOtpExpiry: null
-      }
-    });
 
     // Generate new token with updated role
     const token = generateToken(updatedUser.id, updatedUser.role, updatedUser.email, updatedUser.partnerId);
@@ -458,6 +533,72 @@ const verifyRescuerUpgradeOtp = async (req, res) => {
 };
 
 /**
+ * @desc Get current user's notification preferences
+ * @route GET /api/users/notification-preferences
+ * @access Private
+ */
+const getNotificationPreferences = async (req, res) => {
+  try {
+    const user = await prisma.user.findUnique({
+      where: { id: req.user.id },
+      select: {
+        pushNotificationsEnabled: true,
+        fcmToken: true,
+      },
+    });
+
+    if (!user) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    res.json({
+      pushNotificationsEnabled: user.pushNotificationsEnabled !== false,
+      hasToken: Boolean(user.fcmToken),
+    });
+  } catch (error) {
+    console.error('Error fetching notification preferences:', error);
+    res.status(500).json({ error: 'Internal Server Error' });
+  }
+};
+
+/**
+ * @desc Update current user's notification preferences
+ * @route PATCH /api/users/notification-preferences
+ * @access Private
+ */
+const updateNotificationPreferences = async (req, res) => {
+  try {
+    const { pushNotificationsEnabled } = req.body;
+
+    if (typeof pushNotificationsEnabled !== 'boolean') {
+      return res.status(400).json({ error: 'pushNotificationsEnabled must be a boolean' });
+    }
+
+    const updated = await prisma.user.update({
+      where: { id: req.user.id },
+      data: pushNotificationsEnabled
+        ? { pushNotificationsEnabled: true }
+        : { pushNotificationsEnabled: false, fcmToken: null },
+      select: {
+        pushNotificationsEnabled: true,
+        fcmToken: true,
+      },
+    });
+
+    res.json({
+      message: pushNotificationsEnabled
+        ? 'Push notifications enabled'
+        : 'Push notifications disabled',
+      pushNotificationsEnabled: updated.pushNotificationsEnabled,
+      hasToken: Boolean(updated.fcmToken),
+    });
+  } catch (error) {
+    console.error('Error updating notification preferences:', error);
+    res.status(500).json({ error: 'Internal Server Error' });
+  }
+};
+
+/**
  * @desc Save or update the FCM token for a user
  * @route POST /api/users/fcm-token
  * @access Private
@@ -465,18 +606,37 @@ const verifyRescuerUpgradeOtp = async (req, res) => {
 const saveFcmToken = async (req, res) => {
   try {
     const userId = req.user.id;
-    const { fcmToken } = req.body;
-    
-    if (!fcmToken) {
-      return res.status(400).json({ error: 'FCM Token is required' });
+    const rawToken = req.body?.fcmToken;
+    const fcmToken = typeof rawToken === 'string' ? rawToken.trim() : '';
+
+    if (!fcmToken || fcmToken.length > 4096) {
+      return res.status(400).json({ error: 'Valid FCM Token is required' });
     }
 
-    await prisma.user.update({
+    const existing = await prisma.user.findUnique({
       where: { id: userId },
-      data: { fcmToken }
+      select: { fcmToken: true, pushNotificationsEnabled: true },
     });
 
-    res.json({ message: 'FCM Token saved successfully' });
+    if (!existing) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    if (existing.pushNotificationsEnabled === false) {
+      return res.status(403).json({
+        error: 'Push notifications are disabled in your notification preferences',
+        code: 'PUSH_NOTIFICATIONS_DISABLED',
+      });
+    }
+
+    if (existing.fcmToken !== fcmToken) {
+      await prisma.user.update({
+        where: { id: userId },
+        data: { fcmToken },
+      });
+    }
+
+    res.json({ message: 'FCM Token saved successfully', alreadyRegistered: existing.fcmToken === fcmToken });
   } catch (error) {
     console.error('Error saving FCM token:', error);
     res.status(500).json({ error: 'Internal Server Error' });
@@ -524,6 +684,8 @@ module.exports = {
   getProfile,
   requestRescuerUpgradeOtp,
   verifyRescuerUpgradeOtp,
+  getNotificationPreferences,
+  updateNotificationPreferences,
   saveFcmToken,
   updateRescuerLocation
 };

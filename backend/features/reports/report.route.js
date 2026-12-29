@@ -1,9 +1,24 @@
 const express = require('express');
 const router = express.Router();
 const reportController = require('./report.controller');
-const { verifyToken, allowRoles } = require('../auth/auth.middleware');
+const { verifyToken, optionalVerifyToken, allowRoles } = require('../auth/auth.middleware');
+const {
+  visionAnalyzeGlobalLimiter,
+  visionAnalyzeIpLimiter,
+  visionAnalyzeUserLimiter,
+} = require('../../utils/rateLimiters');
 
-// Create a new report
+// Pre-submission AI animal image analysis (authenticated, rate-limited)
+router.post(
+  '/analyze-image',
+  verifyToken,
+  visionAnalyzeGlobalLimiter,
+  visionAnalyzeIpLimiter,
+  visionAnalyzeUserLimiter,
+  reportController.analyzeReportImage
+);
+
+// Create a new report (requires validated image assessment or server-side emergency check)
 router.post('/', verifyToken, reportController.createReport);
 
 // Get my reports
@@ -21,8 +36,8 @@ router.get('/', verifyToken, allowRoles('ADMIN', 'VET', 'RESCUER', 'NGO'), repor
 // Get all verified clinics for routing
 router.get('/clinics', verifyToken, reportController.getClinics);
 
-// Get report by ID (public route so anyone with the link/ID can track)
-router.get('/:id', reportController.getReportById);
+// Get report by ID (public returns restricted status view; authorized participants get full view)
+router.get('/:id', optionalVerifyToken, reportController.getReportById);
 
 // Update report status (restricted to staff)
 router.patch('/:id/status', verifyToken, allowRoles('ADMIN', 'VET', 'RESCUER', 'NGO'), reportController.updateReportStatus);

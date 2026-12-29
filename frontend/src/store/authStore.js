@@ -108,6 +108,8 @@ export const useAuthStore = create(
       
       clearFirstLogin: () => set({ isFirstLogin: false }),
 
+      setUser: (nextUser) => set({ user: nextUser }),
+
       updateProfileAction: async (name, email, phone, avatarUrl, clinicLat, clinicLng, upiId, upiQrCode, razorpayId, address, city, state) => {
         set({ isLoading: true });
         try {
@@ -181,7 +183,19 @@ export const useAuthStore = create(
         }
       },
 
+      setTokens: (token, refreshToken) => set((state) => ({
+        token,
+        ...(refreshToken ? { refreshToken } : { refreshToken: state.refreshToken }),
+      })),
+
       logout: () => {
+        const currentRefreshToken = get().refreshToken;
+        const currentUserId = get().user?.id;
+
+        if (currentRefreshToken) {
+          apiClient.post('/auth/logout', { refreshToken: currentRefreshToken }).catch(() => {});
+        }
+
         set({
           isLoggedIn: false,
           user: null,
@@ -190,7 +204,6 @@ export const useAuthStore = create(
           isFirstLogin: false
         });
         // Clear all cached store data on logout
-        // Dynamic imports prevent circular dependency issues
         import('./postStore').then(({ usePostStore }) => {
           usePostStore.getState().clearCache();
         });
@@ -200,21 +213,23 @@ export const useAuthStore = create(
         import('./campaignStore').then(({ useCampaignStore }) => {
           useCampaignStore.getState().clearCache();
         });
-        // Profile stores are user-scoped (key: straycare_profile_<userId>, straycare_vet_profile_<userId>)
-        // so they are naturally isolated per user — no explicit clear needed
         import('./vetProfileStore').then(({ getVetProfileStore }) => {
           try {
-            const raw = localStorage.getItem('straycare_user');
-            if (raw) {
-              const parsed = JSON.parse(raw);
-              const userId = parsed?.state?.user?.id;
-              if (userId) getVetProfileStore(userId).getState().clearCache();
-            }
-          } catch { /* intentionally ignored — best-effort cleanup */ }
+            if (currentUserId) getVetProfileStore(currentUserId).getState().clearCache();
+          } catch { /* best-effort cleanup */ }
         });
         import('./vetDataStore').then(({ useVetDataStore }) => {
           useVetDataStore.getState().clearCache();
         });
+        import('./rescueStore').then(({ useRescueStore }) => {
+          useRescueStore.getState().clearCache();
+        });
+        import('./chatStore').then(({ useChatStore }) => {
+          useChatStore.getState().clearUserSessions();
+        });
+        try {
+          localStorage.removeItem('activeRescue');
+        } catch { /* best-effort cleanup */ }
       },
     }),
     {

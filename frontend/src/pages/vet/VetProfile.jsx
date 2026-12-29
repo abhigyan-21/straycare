@@ -7,6 +7,7 @@ import {
     Clock,
     Award,
     Settings,
+    Bell,
     LogOut,
     Phone,
     Mail,
@@ -26,6 +27,7 @@ import { useAuthStore } from '../../store/authStore';
 import '../../styles/vet/VetProfile.css';
 import { uploadUserDocument } from '../../services/api';
 import ActionLoader from '../../components/ActionLoader';
+import NotificationPreferences from '../../components/user/NotificationPreferences';
 import { useVetProfileStore } from '../../store/vetProfileStore';
 import { processPDF } from '../../utils/pdfUtils';
 import { fetchLocationDetails } from '../../utils/mapUtils';
@@ -307,17 +309,26 @@ const VetProfile = () => {
     };
 
     const handleViewDocument = (doc) => {
-        if (!doc.fileData) return;
+        if (!doc.fileData || typeof doc.fileData !== 'string') return;
+        const allowed = ['data:application/pdf;base64,', 'data:image/jpeg;base64,', 'data:image/png;base64,', 'data:image/webp;base64,'];
+        if (!allowed.some((p) => doc.fileData.startsWith(p))) {
+            alert('Unsupported document format.');
+            return;
+        }
         try {
-            const newTab = window.open();
-            if (newTab) {
-                newTab.document.write(
-                    `<iframe src="${doc.fileData}" frameborder="0" style="border:0; top:0px; left:0px; bottom:0px; right:0px; width:100%; height:100%;" allowfullscreen></iframe>`
-                );
-                newTab.document.title = doc.name;
-            } else {
+            const [header, base64] = doc.fileData.split(',');
+            const mime = header.match(/data:(.*);base64/)?.[1] || 'application/octet-stream';
+            const binary = atob(base64);
+            const bytes = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+            const blobUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+            const newTab = window.open(blobUrl, '_blank', 'noopener,noreferrer');
+            if (!newTab) {
+                URL.revokeObjectURL(blobUrl);
                 alert('Pop-up blocker is enabled. Please allow pop-ups for this site.');
+                return;
             }
+            setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
         } catch (e) {
             console.error('Failed to view document:', e);
             alert('Unable to open document preview.');
@@ -506,6 +517,9 @@ const VetProfile = () => {
                         </div>
                     </div>
                 );
+
+            case 'notifications':
+                return <NotificationPreferences />;
 
             case 'settings':
                 return (
@@ -830,6 +844,12 @@ const VetProfile = () => {
                                 onClick={() => setActiveTab('certs')}
                             >
                                 <Award size={20} /> Certifications
+                            </button>
+                            <button
+                                className={`nav-btn ${activeTab === 'notifications' ? 'active' : ''}`}
+                                onClick={() => setActiveTab('notifications')}
+                            >
+                                <Bell size={20} /> Notifications
                             </button>
                             <button
                                 className={`nav-btn ${activeTab === 'settings' ? 'active' : ''}`}

@@ -2,19 +2,33 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Helmet } from 'react-helmet-async';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useRescueStore } from '../../store/rescueStore';
-import { MapContainer, TileLayer, Marker, Popup, useMap, Polyline } from 'react-leaflet';
+import { MapContainer, Marker, Popup, Polyline } from 'react-leaflet';
 import L from 'leaflet';
+import markerIcon2x from 'leaflet/dist/images/marker-icon-2x.png';
+import markerIcon from 'leaflet/dist/images/marker-icon.png';
+import markerShadow from 'leaflet/dist/images/marker-shadow.png';
 import io from 'socket.io-client';
 import '../../styles/user/LiveTracking.css';
 import apiClient, { getPartner } from '../../services/api';
 import { User } from 'lucide-react';
+import {
+  extractCoords,
+  fetchOsrmRoute,
+  getDistanceKm,
+  normalizeCoords,
+} from '../../utils/mapHelpers';
+import {
+  MapRecenter,
+  MapResizeHandler,
+  ResilientTileLayer,
+} from '../../components/map/TrackingMapLayers';
 
-// Fix for default marker icons in Leaflet with React
+// Fix for default marker icons using locally bundled Leaflet assets
 delete L.Icon.Default.prototype._getIconUrl;
 L.Icon.Default.mergeOptions({
-  iconRetinaUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-icon-2x.png',
-  iconUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-icon.png',
-  shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-shadow.png',
+  iconRetinaUrl: markerIcon2x,
+  iconUrl: markerIcon,
+  shadowUrl: markerShadow,
 });
 
 // Memoize Icons
@@ -36,22 +50,8 @@ const userIcon = new L.Icon({ iconUrl: pickupImg, iconSize: [45, 45], iconAnchor
 
 const SOCKET_URL = import.meta.env.VITE_SOCKET_URL || import.meta.env.VITE_API_BASE_URL?.replace('/api', '') || 'http://localhost:5000';
 
-// Haversine formula to calculate distance in KM
-function getDistance(lat1, lon1, lat2, lon2) {
-  if (lat1 === undefined || lon1 === undefined || lat2 === undefined || lon2 === undefined) return 0;
-  const R = 6371; // Radius of the earth in km
-  const dLat = (lat2 - lat1) * Math.PI / 180;
-  const dLon = (lon2 - lon1) * Math.PI / 180;
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
-    Math.sin(dLon / 2) * Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return R * c;
-}
-
-const defaultHospitalPos = [30.7500, 76.8000];
-const defaultUserPos = [30.7200, 76.7600];
+const DEMO_HOSPITAL_POS = [30.7500, 76.8000];
+const DEMO_USER_POS = [30.7200, 76.7600];
 
 function LiveTracking() {
   const { reportId } = useParams();
@@ -112,23 +112,25 @@ function LiveTracking() {
 
 
   const reportUserPos = useMemo(() => {
-    return report
-      ? (report.location || [report.locationLat, report.locationLng])
-      : defaultUserPos;
-  }, [report]);
+    if (isDemo) return DEMO_USER_POS;
+    if (!report) return null;
+    return extractCoords(report);
+  }, [report, isDemo]);
 
   const reportHospitalPos = useMemo(() => {
+    if (isDemo) return DEMO_HOSPITAL_POS;
     const rescuerPartner = getPartner(report?.rescuer);
     const reportPartner = getPartner(report);
-    return rescuerPartner?.lat && rescuerPartner?.lng
-      ? [rescuerPartner.lat, rescuerPartner.lng]
-      : reportPartner?.lat && reportPartner?.lng
-        ? [reportPartner.lat, reportPartner.lng]
-        : defaultHospitalPos;
-  }, [report]);
+    return (
+      normalizeCoords(rescuerPartner?.lat, rescuerPartner?.lng) ||
+      normalizeCoords(reportPartner?.lat, reportPartner?.lng) ||
+      null
+    );
+  }, [report, isDemo]);
 
-  const [rescuerPos, setRescuerPos] = useState(reportHospitalPos);
+  const [rescuerPos, setRescuerPos] = useState(isDemo ? DEMO_HOSPITAL_POS : null);
   const [fullRoute, setFullRoute] = useState([]);
+  const [routeUnavailable, setRouteUnavailable] = useState(false);
   const [journeyStage, setJourneyStage] = useState('EN_ROUTE');
   const [arrivalTime, setArrivalTime] = useState(10);
   const [status, setStatus] = useState('RESCUER ON THE WAY');
@@ -146,67 +148,93 @@ function LiveTracking() {
   useEffect(() => {
     if (isLoadingReport) return;
     if (isDemo) return; // For demo, let the simulation drive rescuerPos
-    if (report?.rescuerLat && report?.rescuerLng) {
-      setRescuerPos([report.rescuerLat, report.rescuerLng]);
-    } else {
+    const liveCoords = normalizeCoords(report?.rescuerLat, report?.rescuerLng);
+    if (liveCoords) {
+      setRescuerPos(liveCoords);
+    } else if (reportHospitalPos) {
       setRescuerPos(reportHospitalPos);
+    } else {
+      setRescuerPos(null);
     }
   }, [report?.rescuerLat, report?.rescuerLng, reportHospitalPos, isLoadingReport, isDemo]);
 
-  // Fetch Route from OSRM
+  // Fetch Route from OSRM with timeout & cancellation
   useEffect(() => {
     if (isLoadingReport) return;
     if (!isDemo && !isAssigned) return; // Do not fetch route if not assigned
 
+    const start = journeyStage === 'EN_ROUTE' ? reportHospitalPos : reportUserPos;
+    const end = journeyStage === 'EN_ROUTE' ? reportUserPos : reportHospitalPos;
+    if (!start || !end) {
+      setFullRoute([]);
+      setRouteUnavailable(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    let cancelled = false;
+
     const fetchRoute = async () => {
-      try {
-        setFullRoute([]);
-        const start = journeyStage === 'EN_ROUTE' ? reportHospitalPos : reportUserPos;
-        const end = journeyStage === 'EN_ROUTE' ? reportUserPos : reportHospitalPos;
+      setRouteUnavailable(false);
+      const result = await fetchOsrmRoute(start, end, { timeoutMs: 8000, signal: controller.signal });
+      if (cancelled) return;
 
-        const url = `https://router.project-osrm.org/route/v1/driving/${start[1]},${start[0]};${end[1]},${end[0]}?overview=full&geometries=geojson`;
-        const res = await fetch(url);
-        const data = await res.json();
-
-        if (data.routes && data.routes[0]) {
-          const coords = data.routes[0].geometry.coordinates.map(c => [c[1], c[0]]);
-          setFullRoute(coords);
-          routeIndexRef.current = 0; // Reset index ref
-          setIsFlipped(journeyStage === 'RESCUING');
-
-          // Set real ETA from OSRM on the floating rescue button
-          const etaMins = Math.ceil(data.routes[0].duration / 60);
-          updateRescueEta(etaMins);
-
-          if (isDemo) {
-            setRescuerPos(coords[0]);
-            setProgress(0);
-          }
+      if (result) {
+        setFullRoute(result.coords);
+        routeIndexRef.current = 0; // Reset index ref
+        setIsFlipped(journeyStage === 'RESCUING');
+        if (result.durationMins !== null) {
+          updateRescueEta(result.durationMins);
         }
-      } catch (err) {
-        console.error("Routing error:", err);
-        setFullRoute([reportHospitalPos, reportUserPos]);
+        if (isDemo) {
+          setRescuerPos(result.coords[0]);
+          setProgress(0);
+        }
+      } else {
+        setFullRoute([]);
+        setRouteUnavailable(true);
       }
     };
 
     fetchRoute();
     startRescue(reportId || 'demo-123', 'user', null);
-  }, [journeyStage, reportId, startRescue, isLoadingReport, isDemo, isAssigned, reportUserPos, reportHospitalPos]);
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [journeyStage, reportId, startRescue, updateRescueEta, isLoadingReport, isDemo, isAssigned, reportUserPos, reportHospitalPos]);
 
   useEffect(() => {
-    socketRef.current = io(SOCKET_URL);
-    socketRef.current.emit('join-track', reportId || 'demo-123');
+    let token = null;
+    try {
+      const raw = localStorage.getItem('straycare_user');
+      token = raw ? JSON.parse(raw)?.state?.token || null : null;
+    } catch {
+      token = null;
+    }
+
+    socketRef.current = io(SOCKET_URL, {
+      auth: token ? { token } : undefined,
+    });
+    if (!isDemo) {
+      socketRef.current.emit('join-track', reportId || 'demo-123');
+    }
 
     socketRef.current.on('location-updated', (data) => {
       if (!isSimulating) {
-        setRescuerPos([data.lat, data.lng]);
-        if (data.arrivalTime) setArrivalTime(data.arrivalTime);
-        if (data.stage) setJourneyStage(data.stage);
+        const nextCoords = normalizeCoords(data?.lat, data?.lng);
+        if (nextCoords) {
+          setRescuerPos(nextCoords);
+        }
+        if (data?.arrivalTime) setArrivalTime(data.arrivalTime);
+        if (data?.stage) setJourneyStage(data.stage);
+        if (data?.status) setStatus(data.status);
       }
     });
 
     return () => socketRef.current.disconnect();
-  }, [reportId, isSimulating]);
+  }, [reportId, isSimulating, isDemo]);
 
   // Simulation Logic (Only for Demo flows)
   useEffect(() => {
@@ -225,14 +253,7 @@ function LiveTracking() {
         const currentProgress = Math.round((nextIndex / (fullRoute.length - 1)) * 100);
         setProgress(currentProgress);
 
-        socketRef.current.emit('update-location', {
-          reportId: reportId || 'demo-123',
-          lat: nextPos[0],
-          lng: nextPos[1],
-          stage: journeyStage,
-          arrivalTime: Math.max(1, Math.round(10 - (currentProgress / 10)))
-        });
-
+        // Demo simulation stays strictly client-side (never emits location updates to server)
         updateRescueEta(Math.max(1, Math.round(10 - (currentProgress / 10))));
       } else {
         // Destination Reached
@@ -256,19 +277,19 @@ function LiveTracking() {
     if (isDemo) {
       return progress;
     }
-    if (!isAssigned) {
-      return 0; // Progress is 0 if no rescuer assigned
+    if (!isAssigned || !reportHospitalPos || !reportUserPos || !rescuerPos) {
+      return 0;
     }
-    const totalDist = getDistance(reportHospitalPos[0], reportHospitalPos[1], reportUserPos[0], reportUserPos[1]);
-    if (totalDist <= 0) return 0;
+    const totalDist = getDistanceKm(reportHospitalPos, reportUserPos);
+    if (!totalDist || totalDist <= 0) return 0;
 
     if (journeyStage === 'EN_ROUTE') {
-      const currentDist = getDistance(rescuerPos[0], rescuerPos[1], reportUserPos[0], reportUserPos[1]);
+      const currentDist = getDistanceKm(rescuerPos, reportUserPos);
+      if (currentDist === null) return 0;
       return Math.max(0, Math.min(100, Math.round(((totalDist - currentDist) / totalDist) * 100)));
     } else {
-      // For 'RESCUING', rescuer is moving from User to Hospital.
-      // Progress starts at 0% (at User) and goes to 100% (at Hospital).
-      const distFromUser = getDistance(rescuerPos[0], rescuerPos[1], reportUserPos[0], reportUserPos[1]);
+      const distFromUser = getDistanceKm(rescuerPos, reportUserPos);
+      if (distFromUser === null) return 0;
       return Math.max(0, Math.min(100, Math.round((distFromUser / totalDist) * 100)));
     }
   }, [isDemo, isAssigned, progress, reportHospitalPos, reportUserPos, rescuerPos, journeyStage]);
@@ -290,9 +311,13 @@ function LiveTracking() {
   } else if (!isDemo && isAssigned) {
     if (journeyStage === 'EN_ROUTE') {
       displayStatus = 'RESCUER ON THE WAY';
-      const dist = getDistance(rescuerPos[0], rescuerPos[1], reportUserPos[0], reportUserPos[1]);
-      const mins = Math.max(1, Math.ceil((dist / 40) * 60));
-      displayArrivalTime = `ARRIVING IN ${mins} MINS`;
+      const dist = getDistanceKm(rescuerPos, reportUserPos);
+      if (dist !== null) {
+        const mins = Math.max(1, Math.ceil((dist / 40) * 60));
+        displayArrivalTime = `ARRIVING IN ${mins} MINS`;
+      } else {
+        displayArrivalTime = 'ESTIMATING ARRIVAL...';
+      }
     } else if (journeyStage === 'RESCUING') {
       displayStatus = 'HEADING TO CLINIC';
       displayArrivalTime = 'ANIMAL PICKED UP — EN ROUTE TO CLINIC';
@@ -538,44 +563,60 @@ function LiveTracking() {
 
           <div className="tracking-right">
             <div className="map-container">
-              <MapContainer center={rescuerPos} zoom={14} scrollWheelZoom={true} style={{ height: '100%', width: '100%' }}>
-                <TileLayer
-                  attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>'
-                  url="https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png"
-                />
-
-                {fullRoute.length > 0 && (isAssigned || isDemo) && (
-                  <Polyline positions={fullRoute} color="#8BC34A" weight={6} opacity={0.8} />
-                )}
-
-                <Marker position={reportUserPos} icon={userIcon}><Popup>Your Location</Popup></Marker>
-                <Marker position={reportHospitalPos} icon={hospitalIcon}><Popup>Clinic</Popup></Marker>
-
-                {/* Force rescuer marker to be on top with higher zIndexOffset */}
-                {(isAssigned || isDemo) && (
-                  <Marker
-                    position={rescuerPos}
-                    icon={isFlipped ? ambIconFlipped : ambIconNormal}
-                    zIndexOffset={1000}
+              {isLoadingReport && !isDemo ? (
+                <div className="map-state-fallback">Loading rescue map coordinates...</div>
+              ) : !(rescuerPos || reportUserPos || reportHospitalPos) ? (
+                <div className="map-state-fallback">
+                  Live location coordinates are unavailable for this report right now.
+                </div>
+              ) : (
+                <>
+                  {routeUnavailable && (isAssigned || isDemo) && (
+                    <div className="map-route-notice">
+                      Route unavailable — showing live markers only.
+                    </div>
+                  )}
+                  <MapContainer
+                    center={rescuerPos || reportUserPos || reportHospitalPos}
+                    zoom={14}
+                    scrollWheelZoom={true}
+                    style={{ height: '100%', width: '100%' }}
                   >
-                    <Popup>Rescuer ({journeyStage === 'EN_ROUTE' ? 'To You' : 'To Clinic'})</Popup>
-                  </Marker>
-                )}
+                    <ResilientTileLayer />
+                    <MapResizeHandler />
 
-                <MapRecenter center={rescuerPos} />
-              </MapContainer>
+                    {fullRoute.length > 0 && (isAssigned || isDemo) && (
+                      <Polyline positions={fullRoute} color="#8BC34A" weight={6} opacity={0.8} />
+                    )}
+
+                    {reportUserPos && (
+                      <Marker position={reportUserPos} icon={userIcon}><Popup>Your Location</Popup></Marker>
+                    )}
+                    {reportHospitalPos && (
+                      <Marker position={reportHospitalPos} icon={hospitalIcon}><Popup>Clinic</Popup></Marker>
+                    )}
+
+                    {/* Force rescuer marker to be on top with higher zIndexOffset */}
+                    {(isAssigned || isDemo) && rescuerPos && (
+                      <Marker
+                        position={rescuerPos}
+                        icon={isFlipped ? ambIconFlipped : ambIconNormal}
+                        zIndexOffset={1000}
+                      >
+                        <Popup>Rescuer ({journeyStage === 'EN_ROUTE' ? 'To You' : 'To Clinic'})</Popup>
+                      </Marker>
+                    )}
+
+                    <MapRecenter center={rescuerPos || reportUserPos || reportHospitalPos} />
+                  </MapContainer>
+                </>
+              )}
             </div>
           </div>
         </div>
       </div>
     </>
   );
-}
-
-function MapRecenter({ center }) {
-  const map = useMap();
-  useEffect(() => { map.panTo(center, { animate: true, duration: 0.3 }); }, [center, map]);
-  return null;
 }
 
 export default LiveTracking;
